@@ -115,6 +115,55 @@ impl SettingsStore {
             && !stored.is_some_and(|cred| cred.username == account && cred.password == password))
     }
 
+    /// 原子保存实验室 VPS 配置及其可选 SSH 密码（写盘失败时自动回滚 Windows 凭据）。
+    pub fn save_vps_credential(
+        &self,
+        settings: &Settings,
+        vps_id: &str,
+        password: &str,
+        clear_password: bool,
+        stored: Option<&StoredCredential>,
+        mut write_credential: impl FnMut(Option<&StoredCredential>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let normalized = settings.normalized();
+        let vps = normalized
+            .find_vps(vps_id)
+            .ok_or_else(|| "找不到要保存的服务器配置".to_string())?;
+        let ssh_user = if vps.ssh_user.trim().is_empty() {
+            "ssh"
+        } else {
+            vps.ssh_user.trim()
+        };
+
+        let file = self
+            .stage(&normalized)
+            .map_err(|err| format!("准备配置失败：{err}"))?;
+
+        let mutated_cred = if clear_password {
+            write_credential(None)?;
+            true
+        } else if !password.is_empty() {
+            let next_cred = StoredCredential {
+                username: ssh_user.to_owned(),
+                password: password.to_owned(),
+            };
+            write_credential(Some(&next_cred))?;
+            true
+        } else {
+            false
+        };
+
+        if let Err(err) = file.persist(&self.path) {
+            if mutated_cred {
+                write_credential(stored).map_err(|rollback| {
+                    format!("提交配置失败，恢复原 SSH 凭据也失败：{rollback}")
+                })?;
+            }
+            return Err(format!("提交配置失败：{}", err.error));
+        }
+        Ok(())
+    }
+
     pub fn save_account(
         &self,
         settings: &Settings,

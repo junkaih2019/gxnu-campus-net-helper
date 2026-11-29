@@ -21,8 +21,10 @@ const TRAFFIC_FILE: &str = "traffic.json";
 const RETENTION_DAYS: i64 = 90;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 const DEFAULT_ACCOUNT_KEY: &str = "_default";
+const HASHED_KEY_PREFIX: &str = "fp1:";
+const TRAFFIC_FP_DOMAIN: &str = "gxnu-traffic-fp-v1";
 
-/// 磁盘持久化结构：按账号键分桶，内部按 `YYYY-MM-DD` 存 `(rx_bytes, tx_bytes)`。
+/// 磁盘持久化结构：按脱敏账号指纹键分桶，内部按 `YYYY-MM-DD` 存 `(rx_bytes, tx_bytes)`。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct TrafficDisk {
     #[serde(default)]
@@ -35,13 +37,54 @@ struct DayCounters {
     tx: u64,
 }
 
+fn is_hashed_or_default_key(key: &str) -> bool {
+    key == DEFAULT_ACCOUNT_KEY
+        || (key.len() == HASHED_KEY_PREFIX.len() + 32
+            && key.starts_with(HASHED_KEY_PREFIX)
+            && key[HASHED_KEY_PREFIX.len()..]
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// 生成本机加盐脱敏的流量分桶键（自动剥离 `@unicom` 等后缀；已是 `fp1:<32hex>` 或 `_default` 时幂等直返）。
 pub fn account_key_of(student_id: &str) -> String {
     let trimmed = student_id.trim();
     if trimmed.is_empty() {
-        DEFAULT_ACCOUNT_KEY.to_string()
-    } else {
-        trimmed.to_string()
+        return DEFAULT_ACCOUNT_KEY.to_string();
     }
+    if is_hashed_or_default_key(trimmed) {
+        return trimmed.to_string();
+    }
+    match crate::credentials::salted_student_fingerprint(TRAFFIC_FP_DOMAIN, trimmed) {
+        Some(hex) => format!("{HASHED_KEY_PREFIX}{hex}"),
+        None => DEFAULT_ACCOUNT_KEY.to_string(),
+    }
+}
+
+/// 将旧版 `traffic.json` 中的明文学号桶（含带 `@` 后缀或已从配置删除的历史账号）原地无损合并至 `fp1:` 指纹桶。
+fn migrate_plaintext_keys(disk: &mut TrafficDisk) -> bool {
+    let legacy_keys: Vec<String> = disk
+        .accounts
+        .keys()
+        .filter(|k| !is_hashed_or_default_key(k))
+        .cloned()
+        .collect();
+    if legacy_keys.is_empty() {
+        return false;
+    }
+    for old_key in legacy_keys {
+        let Some(days) = disk.accounts.remove(&old_key) else {
+            continue;
+        };
+        let new_key = account_key_of(&old_key);
+        let target = disk.accounts.entry(new_key).or_default();
+        for (date, counters) in days {
+            let entry = target.entry(date).or_default();
+            entry.rx = entry.rx.saturating_add(counters.rx);
+            entry.tx = entry.tx.saturating_add(counters.tx);
+        }
+    }
+    true
 }
 
 /// 读取当前处于连接状态的物理网卡（以太网 / Wi-Fi）的 `(InOctets, OutOctets)` 计数。
@@ -160,30 +203,42 @@ pub struct TrafficTracker {
 impl TrafficTracker {
     pub fn new(app_dir: &Path) -> Self {
         let path = app_dir.join(TRAFFIC_FILE);
+        let file_existed = path.exists();
         let mut disk = read_disk(&path).unwrap_or_else(|err| {
             logging::warn(&format!("[TRAFFIC_ERROR] 读取流量历史失败：{err}"));
             TrafficDisk::default()
         });
         let today = Local::now().date_naive();
+        let migrated = migrate_plaintext_keys(&mut disk);
         prune_old_days(&mut disk, today);
+        let mut dirty = false;
+        if migrated && file_existed {
+            if let Err(err) = write_disk(&path, &disk) {
+                logging::warn(&format!("[TRAFFIC_ERROR] 迁移脱敏流量统计失败：{err}"));
+                dirty = true;
+            }
+        }
         Self {
             path,
             disk,
             baselines: HashMap::new(),
             was_online: false,
-            dirty: false,
+            dirty,
             last_flush: Instant::now(),
         }
     }
 
-    /// 供 UI 进程只读加载初始流量摘要（绝不修改守护进程文件）。
+    /// 供 UI 进程只读加载初始流量摘要（内存中兼容旧明文桶，绝不修改守护进程文件）。
     pub fn read_summary(app_dir: &Path, account_key: &str) -> TrafficSummary {
-        let disk = read_disk(&app_dir.join(TRAFFIC_FILE)).unwrap_or_default();
-        build_summary(&disk, account_key, Local::now().date_naive())
+        let mut disk = read_disk(&app_dir.join(TRAFFIC_FILE)).unwrap_or_default();
+        let _ = migrate_plaintext_keys(&mut disk);
+        let key = account_key_of(account_key);
+        build_summary(&disk, &key, Local::now().date_naive())
     }
 
     pub fn summary(&self, account_key: &str, today: NaiveDate) -> TrafficSummary {
-        build_summary(&self.disk, account_key, today)
+        let key = account_key_of(account_key);
+        build_summary(&self.disk, &key, today)
     }
 
     /// 处理一次网卡采样，返回 `(是否有新增流量, 最新摘要)`。
@@ -194,17 +249,18 @@ impl TrafficTracker {
         today: NaiveDate,
         sample: &HashMap<u64, (u64, u64)>,
     ) -> (bool, TrafficSummary) {
+        let key = account_key_of(account_key);
         if !online {
             self.baselines.clone_from(sample);
             self.was_online = false;
-            return (false, build_summary(&self.disk, account_key, today));
+            return (false, build_summary(&self.disk, &key, today));
         }
 
         if !self.was_online {
             // 首次上线或从离线恢复：先建立干净基线，不把离线/启动前累计值算入。
             self.baselines.clone_from(sample);
             self.was_online = true;
-            return (false, build_summary(&self.disk, account_key, today));
+            return (false, build_summary(&self.disk, &key, today));
         }
 
         let mut delta_rx = 0u64;
@@ -224,11 +280,7 @@ impl TrafficTracker {
         let changed = delta_rx > 0 || delta_tx > 0;
         if changed {
             let date_key = format_date(today);
-            let bucket = self
-                .disk
-                .accounts
-                .entry(account_key.to_string())
-                .or_default();
+            let bucket = self.disk.accounts.entry(key.clone()).or_default();
             let day = bucket.entry(date_key).or_default();
             day.rx = day.rx.saturating_add(delta_rx);
             day.tx = day.tx.saturating_add(delta_tx);
@@ -238,7 +290,7 @@ impl TrafficTracker {
             }
         }
 
-        (changed, build_summary(&self.disk, account_key, today))
+        (changed, build_summary(&self.disk, &key, today))
     }
 
     pub fn flush(&mut self) {
@@ -450,5 +502,71 @@ mod tests {
         let summary = reloaded.summary("demo", day2);
         assert_eq!(summary.month_rx_bytes, 2000);
         assert_eq!(summary.today_rx_bytes, 500);
+    }
+
+    #[test]
+    fn migrates_plaintext_and_suffixed_keys_in_place_without_data_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let today = Local::now().date_naive();
+        let today_str = format_date(today);
+        let legacy_json = format!(
+            r#"{{
+  "accounts": {{
+    "2024010615": {{
+      "{today_str}": {{ "rx": 1000, "tx": 200 }}
+    }},
+    "2024010615@unicom": {{
+      "{today_str}": {{ "rx": 500, "tx": 50 }}
+    }},
+    "2023090088": {{
+      "{today_str}": {{ "rx": 9000, "tx": 800 }}
+    }},
+    "_default": {{
+      "{today_str}": {{ "rx": 42, "tx": 7 }}
+    }}
+  }}
+}}"#
+        );
+        let file_path = dir.path().join(TRAFFIC_FILE);
+        fs::write(&file_path, &legacy_json).unwrap();
+
+        let key_self = account_key_of("2024010615");
+        assert!(key_self.starts_with("fp1:"));
+        assert_eq!(key_self.len(), 36);
+        assert_eq!(key_self, account_key_of(" 2024010615@ctc "));
+        assert_eq!(key_self, account_key_of(&key_self), "已哈希键必须幂等直返");
+        assert_eq!(account_key_of(""), "_default");
+
+        // 1. UI 只读入口在守护进程尚未洗盘前即可合并读取旧明文与带后缀桶，且不改动文件
+        let pre_ui = TrafficTracker::read_summary(dir.path(), &key_self);
+        assert_eq!(pre_ui.today_rx_bytes, 1500);
+        assert_eq!(pre_ui.today_tx_bytes, 250);
+        assert!(fs::read_to_string(&file_path)
+            .unwrap()
+            .contains("2024010615"));
+
+        // 2. 守护进程启动立即原地洗盘擦除所有明文学号（含已删账号），且数据零丢失
+        let tracker = TrafficTracker::new(dir.path());
+        let rewritten = fs::read_to_string(&file_path).unwrap();
+        assert!(!rewritten.contains("2024010615"));
+        assert!(!rewritten.contains("2023090088"));
+        assert!(rewritten.contains(&key_self));
+        assert!(rewritten.contains("\"_default\""));
+
+        let s_self = tracker.summary(&key_self, today);
+        assert_eq!(s_self.today_rx_bytes, 1500);
+        assert_eq!(s_self.today_tx_bytes, 250);
+
+        let s_peer = tracker.summary(&account_key_of("2023090088"), today);
+        assert_eq!(s_peer.today_rx_bytes, 9000);
+        assert_eq!(s_peer.today_tx_bytes, 800);
+
+        let s_def = tracker.summary("_default", today);
+        assert_eq!(s_def.today_rx_bytes, 42);
+        assert_eq!(s_def.today_tx_bytes, 7);
+
+        // 3. 再次重启幂等加载，不会二次哈希
+        let tracker2 = TrafficTracker::new(dir.path());
+        assert_eq!(tracker2.summary(&key_self, today).today_rx_bytes, 1500);
     }
 }

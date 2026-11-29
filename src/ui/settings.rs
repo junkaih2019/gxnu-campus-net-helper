@@ -581,9 +581,13 @@ pub fn draw_settings_view(
                                         update_state,
                                         &mut actions,
                                     ),
-                                    SettingsTab::Display => {
-                                        draw_display_page(ui, p, ui_prefs, &mut actions)
-                                    }
+                                    SettingsTab::Display => draw_display_page(
+                                        ui,
+                                        p,
+                                        ui_prefs,
+                                        !saved.lab_vps_list.is_empty(),
+                                        &mut actions,
+                                    ),
                                     SettingsTab::Notify => {
                                         if draw_notify_data_page(ui, p, form, app_dir, log_path) {
                                             actions.test_toast = true;
@@ -2380,6 +2384,7 @@ fn draw_display_page(
     ui: &mut egui::Ui,
     p: &Palette,
     ui_prefs: &mut UiPrefs,
+    has_servers: bool,
     actions: &mut SettingsActions,
 ) {
     page_header(
@@ -2543,21 +2548,108 @@ fn draw_display_page(
 
     ui.add_space(10.0);
 
-    // 4. 主页模块展示开关
+    // 4. 主页卡片布局（单行三选一，替代原本绕口的双开关）
     group_card(ui, p, |ui| {
-        let prev = ui_prefs.show_home_traffic;
-        fluent_toggle_row(
-            ui,
-            p,
-            "主页展示「账号流量与在线设备」卡片",
-            "展示校园网自助服务的运营商实际流量、校园网套餐余量与当前在线终端；关闭后仅保留连接稳定性与运行日志",
-            &mut ui_prefs.show_home_traffic,
-            true,
-            None,
-        );
-        if ui_prefs.show_home_traffic != prev {
-            actions.ui_prefs_changed = true;
-        }
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(bold_text("主页卡片布局", 12.0, p.text));
+            ui.label(body_text(
+                "选择主页中间区域展示的卡片组合（卡片右上角图标也可随时一键互切）",
+                10.5,
+                p.text_muted,
+            ));
+        });
+
+        // 选中项与主页实际渲染保持一致：未登记服务器时主页左卡必然回退为「账号流量」
+        let cur_mode: usize = if !ui_prefs.show_home_traffic {
+            2
+        } else if ui_prefs.effective_home_left_servers(has_servers) {
+            0
+        } else {
+            1
+        };
+        let server_tip = if has_servers {
+            "左卡一键登录/注销实验室服务器，右卡实时查看并发名额"
+        } else {
+            "尚未登记实验室服务器，可在顶栏「Server」页添加后再切换到此布局"
+        };
+        let modes: &[(usize, &str, &str)] = &[
+            (0, "服务器 + 在线设备", server_tip),
+            (
+                1,
+                "账号流量 + 在线设备",
+                "左卡展示运营商实际流量与校园网套餐余量圆环，右卡展示在线设备",
+            ),
+            (
+                2,
+                "极简（仅保留日志）",
+                "隐藏中间双栏卡片，主页仅保留状态条、连接稳定性与运行日志",
+            ),
+        ];
+        let gap = 6.0_f32;
+        let chip_w = ((ui.available_width() - gap * (modes.len() as f32 - 1.0))
+            / modes.len() as f32)
+            .floor()
+            .max(96.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (idx, label, tip) in modes {
+                let active = cur_mode == *idx;
+                let disabled = *idx == 0 && !has_servers;
+                let sense = if disabled {
+                    Sense::hover()
+                } else {
+                    Sense::click()
+                };
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, 28.0), sense);
+                let resp = if disabled {
+                    resp.on_hover_text(*tip)
+                } else {
+                    resp.on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(*tip)
+                };
+                let (fill, stroke, fg) = if active {
+                    (p.accent_soft, Stroke::new(1.2_f32, p.accent), p.accent)
+                } else if disabled {
+                    (p.subtle, Stroke::new(1.0_f32, p.border), p.text_muted)
+                } else if resp.hovered() {
+                    (p.card_hover, Stroke::new(1.0_f32, p.border_strong), p.text)
+                } else {
+                    (p.subtle, Stroke::new(1.0_f32, p.border), p.text_secondary)
+                };
+                ui.painter().rect(
+                    rect,
+                    CornerRadius::same(RADIUS_SM),
+                    fill,
+                    stroke,
+                    StrokeKind::Inside,
+                );
+                let font = if active {
+                    egui::FontId::new(11.0, crate::ui::theme::bold_family())
+                } else {
+                    egui::FontId::proportional(11.0)
+                };
+                ui.painter()
+                    .text(rect.center(), egui::Align2::CENTER_CENTER, *label, font, fg);
+                if resp.clicked() && !active && !disabled {
+                    match *idx {
+                        0 => {
+                            ui_prefs.show_home_traffic = true;
+                            ui_prefs.home_left_servers = Some(true);
+                        }
+                        1 => {
+                            ui_prefs.show_home_traffic = true;
+                            ui_prefs.home_left_servers = Some(false);
+                        }
+                        _ => {
+                            ui_prefs.show_home_traffic = false;
+                        }
+                    }
+                    actions.ui_prefs_changed = true;
+                }
+            }
+        });
     });
 }
 
@@ -2645,8 +2737,7 @@ fn draw_notify_data_page(
                         ui.add(
                             egui::Label::new(body_text(dir_text.as_ref(), 10.5, p.text_muted))
                                 .truncate(),
-                        )
-                        .on_hover_text(dir_text.as_ref());
+                        );
                     },
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2765,7 +2856,7 @@ fn fluent_toggle_row(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn styled_text_box(
+pub(crate) fn styled_text_box(
     ui: &mut egui::Ui,
     p: &Palette,
     id_salt: &str,
@@ -2872,7 +2963,7 @@ fn styled_text_box(
     edit_resp
 }
 
-fn row_divider(ui: &mut egui::Ui, p: &Palette) {
+pub(crate) fn row_divider(ui: &mut egui::Ui, p: &Palette) {
     ui.add_space(6.0);
     let sep = ui.allocate_space(Vec2::new(ui.available_width(), 1.0)).1;
     ui.painter().line_segment(

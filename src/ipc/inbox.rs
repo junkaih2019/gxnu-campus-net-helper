@@ -3,8 +3,11 @@ use std::sync::{mpsc::RecvTimeoutError, Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use super::{DaemonToUi, SnapshotEnvelope, UiToDaemon, CLIENT_QUEUE};
+use crate::lab_vps::VpsOpFeedback;
 use crate::metrics_store::SampleHistory;
-use crate::models::{DisconnectReason, MonitorSnapshot, MonitorState, UpdateState, UpdateStatus};
+use crate::models::{
+    DisconnectReason, LabVpsStatus, MonitorSnapshot, MonitorState, UpdateState, UpdateStatus,
+};
 
 pub const MAX_LOG_LINES: usize = 4000;
 type Reply = (u64, Result<(), String>);
@@ -30,6 +33,8 @@ pub struct UiBatch {
     pub logs: VecDeque<String>,
     pub replies: VecDeque<Reply>,
     pub kick_results: VecDeque<KickResult>,
+    pub lab_vps_statuses: Option<Vec<LabVpsStatus>>,
+    pub lab_vps_feedback: VecDeque<VpsOpFeedback>,
     pub update: Option<UpdateState>,
     pub manual_check: Option<CheckResult>,
     pub manual_update: Option<UpdateCheckResult>,
@@ -239,6 +244,16 @@ impl ClientInbox {
                     state.kick_result((ip, is_local, result));
                     true
                 }
+                DaemonToUi::LabVpsUpdate { statuses, feedback } => {
+                    state.unread.lab_vps_statuses = Some(statuses);
+                    if let Some(fb) = feedback {
+                        if state.unread.lab_vps_feedback.len() == CLIENT_QUEUE {
+                            state.unread.lab_vps_feedback.pop_front();
+                        }
+                        state.unread.lab_vps_feedback.push_back(fb);
+                    }
+                    true
+                }
                 DaemonToUi::UpdateState(update) => {
                     state.update(*update);
                     true
@@ -311,6 +326,7 @@ mod tests {
             active_account_id: String::new(),
             self_service: Default::default(),
             update: Default::default(),
+            lab_vps: Vec::new(),
         }))
     }
 

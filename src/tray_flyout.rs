@@ -245,11 +245,36 @@ struct HitBox {
     rect: RECT,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+enum FlyoutDeviceKind {
+    Pc,
+    Phone,
+    Tablet,
+    Router,
+    Server,
+}
+
+impl FlyoutDeviceKind {
+    fn from_portal(terminal_type: &str, is_server: bool) -> Self {
+        if is_server {
+            return Self::Server;
+        }
+        match terminal_type.trim() {
+            "手机" => Self::Phone,
+            "平板" => Self::Tablet,
+            "路由" => Self::Router,
+            _ => Self::Pc,
+        }
+    }
+}
+
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 struct FlyoutDeviceView {
-    terminal: String,
+    kind: FlyoutDeviceKind,
     ip: String,
+    vps_label: String,
     is_local: bool,
     is_conflict: bool,
     duration: String,
@@ -319,6 +344,7 @@ struct FlyoutState {
     last_account_label: String,
     last_carrier: String,
     accounts: Vec<FlyoutAccountItem>,
+    vps_labels: std::collections::HashMap<String, String>,
     account_dropdown_open: bool,
     vpn_confirm_target: Option<FlyoutAccountItem>,
     local_kick_confirm_ip: Option<String>,
@@ -342,6 +368,7 @@ impl FlyoutState {
         self.telemetry_cache = Vec::new();
         self.hits = Vec::new();
         self.accounts = Vec::new();
+        self.vps_labels = std::collections::HashMap::new();
         self.model = FlyoutModel::default();
         self.account_dropdown_open = false;
         self.vpn_confirm_target = None;
@@ -408,6 +435,7 @@ impl FluentTrayFlyout {
                 last_account_label: init_acct_label,
                 last_carrier: init_carrier,
                 accounts: Vec::new(),
+                vps_labels: std::collections::HashMap::new(),
                 account_dropdown_open: false,
                 vpn_confirm_target: None,
                 local_kick_confirm_ip: None,
@@ -638,13 +666,18 @@ fn compute_height_px(state: &FlyoutState) -> i32 {
     scale(logical_h, d)
 }
 
-fn load_flyout_accounts(app_dir: &Path) -> Vec<FlyoutAccountItem> {
+fn load_flyout_accounts_and_vps(
+    app_dir: &Path,
+) -> (
+    Vec<FlyoutAccountItem>,
+    std::collections::HashMap<String, String>,
+) {
     let store = crate::config::SettingsStore {
         app_dir: app_dir.to_path_buf(),
         path: app_dir.join("config.json"),
     };
     let settings = store.load();
-    settings
+    let accounts = settings
         .accounts
         .iter()
         .map(|acc| FlyoutAccountItem {
@@ -657,7 +690,9 @@ fn load_flyout_accounts(app_dir: &Path) -> Vec<FlyoutAccountItem> {
             is_active: acc.id == settings.active_account_id,
             has_cred: crate::credentials::has_credential_for(&acc.id, &acc.student_id),
         })
-        .collect()
+        .collect();
+    let vps_labels = settings.vps_remarks_by_ip(None);
+    (accounts, vps_labels)
 }
 
 unsafe fn refresh_visible_flyout(hwnd: HWND, state: &mut FlyoutState, opening: bool) -> bool {
@@ -723,7 +758,9 @@ fn refresh_flyout_state(state: &mut FlyoutState, reload_telemetry: bool, now_uni
     }
 
     if reload_telemetry || account_changed {
-        state.accounts = load_flyout_accounts(&state.sources.app_dir);
+        let (accounts, vps_labels) = load_flyout_accounts_and_vps(&state.sources.app_dir);
+        state.accounts = accounts;
+        state.vps_labels = vps_labels;
     }
     if reload_telemetry || state.telemetry_cache.is_empty() {
         state.telemetry_cache = MetricsStore::history(&state.sources.app_dir);
@@ -748,6 +785,7 @@ fn refresh_flyout_state(state: &mut FlyoutState, reload_telemetry: bool, now_uni
         state.traffic_mode,
         &state.telemetry_cache,
         state.range,
+        &state.vps_labels,
     );
 }
 
@@ -763,6 +801,7 @@ fn build_flyout_model(
     traffic_mode: FlyoutTrafficMode,
     telemetry: &[TelemetryPoint],
     range: TimeRange,
+    vps_labels: &std::collections::HashMap<String, String>,
 ) -> FlyoutModel {
     let mon_state = snap.map(|s| s.state).unwrap_or(MonitorState::Paused);
     let monitoring_enabled = snap.is_some_and(|s| s.monitoring_enabled);
@@ -822,7 +861,8 @@ fn build_flyout_model(
     };
 
     // ── Section 1: 账号流量 ──────────────────────────────────────────
-    let has_portal_traffic = ss.data.is_some();
+    let traffic_data = ss.data.as_ref().filter(|d| d.has_traffic_summary());
+    let has_portal_traffic = traffic_data.is_some();
     let (
         traffic_hero,
         traffic_sub,
@@ -837,8 +877,9 @@ fn build_flyout_model(
         traffic_foot_left_dot,
         traffic_foot_right,
         traffic_foot_right_dot,
-    ) = if let Some(data) = &ss.data {
+    ) = if let Some(data) = traffic_data {
         let t = &data.traffic;
+        let cache_lbl = data.cache_age_label(now_unix);
         match traffic_mode {
             FlyoutTrafficMode::Carrier => {
                 let down = t.month_down_mb.max(0.0);
@@ -853,7 +894,10 @@ fn build_flyout_model(
                 let ul_pct = 100u32.saturating_sub(dl_pct);
                 (
                     format_mb(total),
-                    "本月实际 · 运营商不限量".to_string(),
+                    cache_lbl
+                        .as_ref()
+                        .map(|lbl| format!("{lbl} · 运营商不限量"))
+                        .unwrap_or_else(|| "本月实际 · 运营商不限量".to_string()),
                     p.text_muted,
                     false,
                     true,
@@ -887,14 +931,18 @@ fn build_flyout_model(
                 } else {
                     format!("剩余 {:.1}%", (rem_ratio * 100.0).min(99.9))
                 };
-                let right_note = match (
-                    !t.user_group_name.is_empty(),
-                    !t.plan_description.is_empty(),
-                ) {
-                    (true, true) => format!("{} · {}", t.user_group_name, t.plan_description),
-                    (true, false) => t.user_group_name.clone(),
-                    (false, true) => t.plan_description.clone(),
-                    (false, false) => "仅校园网计费".to_string(),
+                let right_note = if let Some(lbl) = &cache_lbl {
+                    lbl.clone()
+                } else {
+                    match (
+                        !t.user_group_name.is_empty(),
+                        !t.plan_description.is_empty(),
+                    ) {
+                        (true, true) => format!("{} · {}", t.user_group_name, t.plan_description),
+                        (true, false) => t.user_group_name.clone(),
+                        (false, true) => t.plan_description.clone(),
+                        (false, false) => "仅校园网计费".to_string(),
+                    }
                 };
                 (
                     if depleted {
@@ -958,7 +1006,7 @@ fn build_flyout_model(
         devices,
         overflow,
         empty_hint,
-    ) = if let Some(data) = &ss.data {
+    ) = if let Some(data) = ss.data.as_ref().filter(|d| d.has_live_snapshot()) {
         let mut devs: Vec<(&OnlineDevice, bool)> = data
             .online_devices
             .iter()
@@ -1000,13 +1048,15 @@ fn build_flyout_model(
                 } else {
                     0
                 };
+                let server_entry = if is_local {
+                    None
+                } else {
+                    vps_labels.get(&dev.ip)
+                };
                 FlyoutDeviceView {
-                    terminal: if dev.terminal_type.is_empty() {
-                        "终端".to_string()
-                    } else {
-                        dev.terminal_type.clone()
-                    },
+                    kind: FlyoutDeviceKind::from_portal(&dev.terminal_type, server_entry.is_some()),
                     ip: dev.ip.clone(),
+                    vps_label: server_entry.cloned().unwrap_or_default(),
                     is_local,
                     is_conflict: !is_local && (at_limit || login_rejected),
                     duration: if secs > 0 {
@@ -1989,9 +2039,9 @@ unsafe fn draw_flyout_contents(
             };
             fill_circle(hdc, left + scale(11, d), cy, scale(3, d), dot_c, dot_c);
 
-            // 固定 32px 两字终端胶囊（PC / 手机 / 平板 / 路由）
+            // 固定 22px 终端矢量图标徽章（PC / 手机 / 平板 / 路由 / 服务器）
             let term_x = left + scale(20, d);
-            let term_w = scale(32, d);
+            let term_w = scale(22, d);
             let term_r = RECT {
                 left: term_x,
                 top: cy - scale(8, d),
@@ -1999,13 +2049,13 @@ unsafe fn draw_flyout_contents(
                 bottom: cy + scale(8, d),
             };
             fill_round_rect(hdc, term_r, scale(4, d), p.pill_bg, p.pill_border);
-            draw_text_line(
+            draw_device_type_icon(
                 hdc,
-                f_bold_sm,
-                &dev.terminal,
-                term_r,
+                (term_r.left + term_r.right) / 2,
+                cy,
+                dev.kind,
+                d,
                 p.text_sec,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
             // IP 列 + 紧贴 IP 右侧的「本机」绿标（非本机行留白，不再正中悬空徽章）
@@ -2045,6 +2095,30 @@ unsafe fn draw_flyout_contents(
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
                 left_end_x = id_r.right;
+            } else if !dev.vps_label.is_empty() {
+                let short_lbl = truncate_chars(&dev.vps_label, 8);
+                let id_x = left_end_x + scale(6, d);
+                let id_w = (measure_text_width(hdc, f_bold_sm, &short_lbl) + scale(10, d))
+                    .clamp(scale(28, d), scale(72, d));
+                let max_right = right - scale(6, d) - scale(36, d) - scale(6, d);
+                if id_x + id_w <= max_right {
+                    let id_r = RECT {
+                        left: id_x,
+                        top: cy - scale(8, d),
+                        right: id_x + id_w,
+                        bottom: cy + scale(8, d),
+                    };
+                    fill_round_rect(hdc, id_r, scale(4, d), p.accent_soft, p.accent_border);
+                    draw_text_line(
+                        hdc,
+                        f_bold_sm,
+                        &short_lbl,
+                        id_r,
+                        p.accent,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    left_end_x = id_r.right;
+                }
             }
 
             // 最右端统一灰底「注销」按钮（仅鼠标悬停时泛红）
@@ -3221,6 +3295,112 @@ unsafe fn draw_plus_icon(
     DeleteObject(pen);
 }
 
+unsafe fn draw_device_type_icon(
+    hdc: windows_sys::Win32::Graphics::Gdi::HDC,
+    cx: i32,
+    cy: i32,
+    kind: FlyoutDeviceKind,
+    d: u32,
+    color: COLORREF,
+) {
+    let stroke = scale(1, d).max(1);
+    let pen = CreatePen(PS_SOLID, stroke, color);
+    let null_b = windows_sys::Win32::Graphics::Gdi::GetStockObject(NULL_BRUSH);
+    let old_p = SelectObject(hdc, pen);
+    let old_b = SelectObject(hdc, null_b);
+    let rr = scale(2, d).max(2);
+
+    match kind {
+        FlyoutDeviceKind::Pc => {
+            // 横向显示器 + 支架底座
+            let scr_bot = cy + scale(2, d);
+            let base_y = cy + scale(4, d);
+            RoundRect(
+                hdc,
+                cx - scale(5, d),
+                cy - scale(5, d),
+                cx + scale(6, d),
+                scr_bot,
+                rr,
+                rr,
+            );
+            MoveToEx(hdc, cx, scr_bot - 1, null_mut());
+            LineTo(hdc, cx, base_y + 1);
+            MoveToEx(hdc, cx - scale(3, d), base_y, null_mut());
+            LineTo(hdc, cx + scale(4, d), base_y);
+        }
+        FlyoutDeviceKind::Server => {
+            // 双层机架式服务器机箱 + 分隔线 + 双层指示灯与散热槽
+            let top = cy - scale(5, d);
+            let bot = cy + scale(6, d);
+            RoundRect(hdc, cx - scale(6, d), top, cx + scale(6, d), bot, rr, rr);
+            MoveToEx(hdc, cx - scale(5, d), cy, null_mut());
+            LineTo(hdc, cx + scale(5, d), cy);
+            let top_cy = (top + cy) / 2;
+            let bot_cy = (cy + bot - 1) / 2;
+            for by in [top_cy, bot_cy] {
+                MoveToEx(hdc, cx - scale(3, d), by, null_mut());
+                LineTo(hdc, cx - scale(2, d) + 1, by);
+                MoveToEx(hdc, cx, by, null_mut());
+                LineTo(hdc, cx + scale(3, d) + 1, by);
+            }
+        }
+        FlyoutDeviceKind::Phone => {
+            // 竖屏窄手机 + 底部触控横条
+            RoundRect(
+                hdc,
+                cx - scale(3, d),
+                cy - scale(5, d),
+                cx + scale(4, d),
+                cy + scale(6, d),
+                rr,
+                rr,
+            );
+            let bar_y = cy + scale(3, d);
+            MoveToEx(hdc, cx - scale(1, d), bar_y, null_mut());
+            LineTo(hdc, cx + scale(2, d), bar_y);
+        }
+        FlyoutDeviceKind::Tablet => {
+            // 平板电脑机身 + 底部圆点
+            RoundRect(
+                hdc,
+                cx - scale(5, d),
+                cy - scale(5, d),
+                cx + scale(5, d),
+                cy + scale(6, d),
+                rr,
+                rr,
+            );
+            let dot_y = cy + scale(3, d);
+            MoveToEx(hdc, cx - scale(1, d), dot_y, null_mut());
+            LineTo(hdc, cx + scale(1, d), dot_y);
+        }
+        FlyoutDeviceKind::Router => {
+            // 路由器机身 + 双天线
+            RoundRect(
+                hdc,
+                cx - scale(6, d),
+                cy,
+                cx + scale(6, d),
+                cy + scale(5, d),
+                rr,
+                rr,
+            );
+            MoveToEx(hdc, cx - scale(3, d), cy, null_mut());
+            LineTo(hdc, cx - scale(4, d), cy - scale(5, d));
+            MoveToEx(hdc, cx + scale(2, d), cy, null_mut());
+            LineTo(hdc, cx + scale(3, d), cy - scale(5, d));
+            let led_y = cy + scale(2, d);
+            MoveToEx(hdc, cx - scale(3, d), led_y, null_mut());
+            LineTo(hdc, cx + scale(1, d), led_y);
+        }
+    }
+
+    SelectObject(hdc, old_b);
+    SelectObject(hdc, old_p);
+    DeleteObject(pen);
+}
+
 unsafe fn draw_shield_alert_icon(
     hdc: windows_sys::Win32::Graphics::Gdi::HDC,
     cx: i32,
@@ -3757,7 +3937,10 @@ mod tests {
                 max_online_devices: Some(3),
                 online_devices: devices,
                 recent_sessions: Vec::new(),
+                ip_usage: Vec::new(),
+                ip_usage_ready: false,
                 fetched_at_unix: now - 30,
+                cached_at_unix: None,
             }),
         }
     }
@@ -3816,6 +3999,7 @@ mod tests {
         let pts = sample_telemetry(now);
         let pal = FlyoutPalette::of(true);
 
+        let empty_vps = std::collections::HashMap::new();
         let carrier_m = build_flyout_model(
             &pal,
             Some(&snap),
@@ -3827,6 +4011,7 @@ mod tests {
             FlyoutTrafficMode::Carrier,
             &pts,
             TimeRange::H7,
+            &empty_vps,
         );
         assert_eq!(carrier_m.status_title, "校园网已连接");
         assert!(carrier_m.has_account);
@@ -3848,6 +4033,7 @@ mod tests {
             FlyoutTrafficMode::Campus,
             &pts,
             TimeRange::H7,
+            &empty_vps,
         );
         assert_eq!(campus_m.chip_carrier, "校园网");
         assert_eq!(campus_m.traffic_hero, "540.1 GB");
@@ -3865,6 +4051,7 @@ mod tests {
             FlyoutTrafficMode::Campus,
             &pts,
             TimeRange::H7,
+            &empty_vps,
         );
         assert_eq!(same_name_m.chip_name, "校园网");
         assert_eq!(same_name_m.chip_carrier, "");
@@ -3961,6 +4148,7 @@ mod tests {
         assert_eq!(state.telemetry_cache.capacity(), 0);
         assert_eq!(state.hits.capacity(), 0);
         assert_eq!(state.accounts.capacity(), 0);
+        assert_eq!(state.vps_labels.capacity(), 0);
         assert_eq!(state.kicking_ips.capacity(), 0);
         assert_eq!(state.model, FlyoutModel::default());
         assert_eq!(state.model.devices.capacity(), 0);
@@ -3978,6 +4166,58 @@ mod tests {
         state.kicking_ips.push(pending.clone());
         state.release_hidden_data();
         assert_eq!(state.kicking_ips, [pending]);
+    }
+
+    #[test]
+    fn vps_remarks_label_non_local_online_devices_in_flyout() {
+        let now = Local::now().timestamp();
+        let snap = sample_snapshot(now);
+        let ss = sample_self_service(now, true);
+        let pts = sample_telemetry(now);
+        let pal = FlyoutPalette::of(true);
+        let local_ip = snap.metrics.effective_campus_ip();
+        let peer_ip = ss
+            .data
+            .as_ref()
+            .unwrap()
+            .online_devices
+            .iter()
+            .find(|d| d.ip != local_ip)
+            .unwrap()
+            .ip
+            .clone();
+        let mut settings = crate::models::Settings::default();
+        settings.upsert_vps(crate::models::LabVpsProfile {
+            id: "vps-1".into(),
+            name: "laba800".into(),
+            host: peer_ip,
+            ssh_port: 22,
+            ssh_user: "root".into(),
+            auth_mode: crate::models::VpsAuthMode::KeyOrConfig,
+            identity_file: String::new(),
+            preferred_account_id: String::new(),
+        });
+        let vps_labels = settings.vps_remarks_by_ip(None);
+        let model = build_flyout_model(
+            &pal,
+            Some(&snap),
+            now,
+            &TrafficSummary::default(),
+            &ss,
+            "联通宽带",
+            "2",
+            FlyoutTrafficMode::Carrier,
+            &pts,
+            TimeRange::H7,
+            &vps_labels,
+        );
+        assert_eq!(model.devices.len(), 2);
+        assert!(model.devices[0].is_local);
+        assert_eq!(model.devices[0].kind, FlyoutDeviceKind::Pc);
+        assert_eq!(model.devices[0].vps_label, "");
+        assert!(!model.devices[1].is_local);
+        assert_eq!(model.devices[1].kind, FlyoutDeviceKind::Server);
+        assert_eq!(model.devices[1].vps_label, "laba800");
     }
 
     #[test]
@@ -4049,6 +4289,7 @@ mod tests {
         } else {
             "2"
         };
+        let empty_vps = std::collections::HashMap::new();
         let model = build_flyout_model(
             &pal,
             Some(&snap),
@@ -4060,6 +4301,7 @@ mod tests {
             mode,
             &pts,
             TimeRange::H7,
+            &empty_vps,
         );
         let mock_accounts = vec![
             FlyoutAccountItem {
@@ -4115,6 +4357,7 @@ mod tests {
             last_account_label: acct_name.into(),
             last_carrier: carrier_code.into(),
             accounts: mock_accounts,
+            vps_labels: std::collections::HashMap::new(),
             account_dropdown_open: overlay == SnapshotOverlay::Dropdown,
             vpn_confirm_target: vpn_target,
             local_kick_confirm_ip: local_kick_ip,

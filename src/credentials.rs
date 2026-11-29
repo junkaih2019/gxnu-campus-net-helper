@@ -11,6 +11,8 @@ use windows_sys::Win32::Security::Credentials::{
 pub const LEGACY_CREDENTIAL_TARGET: &str = "GXNUCampusLogin/v4";
 /// 多账号按 ID 隔离的凭据目标前缀。
 pub const ACCOUNT_CREDENTIAL_PREFIX: &str = "GXNUCampusLogin/v5/";
+/// 实验室 VPS SSH 密码按服务器 ID 隔离的凭据目标前缀。
+pub const VPS_CREDENTIAL_PREFIX: &str = "GXNUCampusLogin/vps/";
 
 /// 生成多账号凭据管理器目标名：`GXNUCampusLogin/v5/<account_id>`。
 pub fn target_for_account(account_id: &str) -> String {
@@ -22,15 +24,74 @@ pub fn target_for_account(account_id: &str) -> String {
     }
 }
 
+/// 生成实验室 VPS SSH 凭据目标名：`GXNUCampusLogin/vps/<vps_id>`。
+pub fn target_for_vps(vps_id: &str) -> String {
+    format!("{VPS_CREDENTIAL_PREFIX}{}", vps_id.trim())
+}
+
 /// 生成简短且唯一的随机账号 ID（如 `acc-a3f81c2e`）。
 pub fn generate_account_id() -> String {
+    random_prefixed_id("acc")
+}
+
+/// 生成简短且唯一的随机实验室 VPS ID（如 `vps-a3f81c2e`）。
+pub fn generate_vps_id() -> String {
+    random_prefixed_id("vps")
+}
+
+/// 读取本机 Windows 安装生成的 `MachineGuid`（普通用户只读，仅重装系统变化），用作本地统计与缓存文件的脱敏盐。
+fn machine_guid() -> &'static str {
+    static GUID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    GUID.get_or_init(|| {
+        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+        winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(
+                r"SOFTWARE\Microsoft\Cryptography",
+                KEY_READ | KEY_WOW64_64KEY,
+            )
+            .and_then(|k| k.get_value::<String, _>("MachineGuid"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    })
+}
+
+/// 计算带本机盐与业务域隔离的纯学号 `HMAC-MD5` 128 位十六进制指纹（自动剥离 `@unicom` 等后缀；空学号返回 `None`）。
+/// 缓存或流量文件即使拷贝到其他电脑，缺少本机 `MachineGuid` 也无法穷举 10 位学号反推身份。
+pub fn salted_student_fingerprint(domain: &str, student_id: &str) -> Option<String> {
+    let clean = student_id.split('@').next().unwrap_or(student_id).trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let key = format!("{domain}|{}", machine_guid());
+    Some(hmac_md5_hex(key.as_bytes(), clean.as_bytes()))
+}
+
+pub(crate) fn hmac_md5_hex(key: &[u8], msg: &[u8]) -> String {
+    const BLOCK: usize = 64;
+    let mut key_block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        key_block[..16].copy_from_slice(&md5::compute(key).0);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(BLOCK + msg.len());
+    inner.extend(key_block.iter().map(|b| b ^ 0x36));
+    inner.extend_from_slice(msg);
+    let inner_digest = md5::compute(&inner).0;
+    let mut outer = Vec::with_capacity(BLOCK + 16);
+    outer.extend(key_block.iter().map(|b| b ^ 0x5c));
+    outer.extend_from_slice(&inner_digest);
+    format!("{:x}", md5::compute(&outer))
+}
+
+fn random_prefixed_id(prefix: &str) -> String {
     let mut bytes = [0u8; 4];
     if getrandom::getrandom(&mut bytes).is_err() {
         let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1) as u32;
         bytes = nanos.to_le_bytes();
     }
     format!(
-        "acc-{:02x}{:02x}{:02x}{:02x}",
+        "{prefix}-{:02x}{:02x}{:02x}{:02x}",
         bytes[0], bytes[1], bytes[2], bytes[3]
     )
 }
@@ -75,6 +136,49 @@ pub fn has_credential_for(account_id: &str, student_id: &str) -> bool {
             .ok()
             .flatten()
             .is_some()
+}
+
+pub fn load_for_vps(vps_id: &str, ssh_user: &str) -> Result<Option<StoredCredential>, String> {
+    let clean_id = vps_id.trim();
+    if clean_id.is_empty() {
+        return Ok(None);
+    }
+    let user = ssh_user.trim();
+    if let Some(cred) = load(&target_for_vps(clean_id))? {
+        if !cred.password.is_empty() && (user.is_empty() || cred.username == user) {
+            return Ok(Some(cred));
+        }
+    }
+    Ok(None)
+}
+
+pub fn save_for_vps(vps_id: &str, ssh_user: &str, password: &str) -> Result<(), String> {
+    let clean_id = vps_id.trim();
+    if clean_id.is_empty() {
+        return Err("缺少服务器配置标识".to_string());
+    }
+    let stored_user = if ssh_user.trim().is_empty() {
+        "ssh"
+    } else {
+        ssh_user.trim()
+    };
+    save(&target_for_vps(clean_id), stored_user, password)
+}
+
+pub fn delete_for_vps(vps_id: &str) -> Result<(), String> {
+    let clean_id = vps_id.trim();
+    if !clean_id.is_empty() {
+        delete(&target_for_vps(clean_id))?;
+    }
+    Ok(())
+}
+
+pub fn has_vps_credential(vps_id: &str, ssh_user: &str) -> bool {
+    !vps_id.trim().is_empty()
+        && load_for_vps(vps_id, ssh_user)
+            .ok()
+            .flatten()
+            .is_some_and(|c| !c.password.is_empty())
 }
 
 /// Win32 的 `CRED_MAX_CREDENTIAL_BLOB_SIZE`（固定 5 × 512 字节）。
@@ -247,5 +351,9 @@ mod tests {
         assert_eq!(target_for_account(""), LEGACY_CREDENTIAL_TARGET);
         let id = generate_account_id();
         assert!(id.starts_with("acc-") && id.len() == 12);
+
+        assert_eq!(target_for_vps("vps-lab1"), "GXNUCampusLogin/vps/vps-lab1");
+        let vps_id = generate_vps_id();
+        assert!(vps_id.starts_with("vps-") && vps_id.len() == 12);
     }
 }

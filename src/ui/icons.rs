@@ -39,6 +39,9 @@ pub enum Icon {
     ChevronDown,
     Folder,
     Monitor,
+    Smartphone,
+    Tablet,
+    Server,
     Plus,
     Trash,
     Download,
@@ -400,6 +403,52 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             );
             painter.line_segment([pt(0.0, 0.30), pt(0.0, 0.64)], st);
             painter.line_segment([pt(-0.34, 0.64), pt(0.34, 0.64)], st);
+        }
+        Icon::Smartphone => {
+            // 竖屏窄机身 + 顶部听筒短线 + 底部触控圆点
+            let body = Rect::from_min_max(pt(-0.44, -0.74), pt(0.44, 0.74));
+            painter.rect_stroke(
+                body,
+                egui::CornerRadius::same(2),
+                st,
+                egui::StrokeKind::Middle,
+            );
+            painter.line_segment([pt(-0.14, -0.50), pt(0.14, -0.50)], st);
+            painter.circle_filled(pt(0.0, 0.48), (s * 0.068).max(1.05_f32), color);
+        }
+        Icon::Tablet => {
+            // 较宽平板机身 + 底部居中圆点
+            let body = Rect::from_min_max(pt(-0.58, -0.74), pt(0.58, 0.74));
+            painter.rect_stroke(
+                body,
+                egui::CornerRadius::same(2),
+                st,
+                egui::StrokeKind::Middle,
+            );
+            painter.circle_filled(pt(0.0, 0.48), (s * 0.068).max(1.05_f32), color);
+        }
+        Icon::Server => {
+            // 双层机架式服务器刀片 + 状态指示圆点 + 散热格栅横线
+            let top_unit = Rect::from_min_max(pt(-0.76, -0.66), pt(0.76, -0.08));
+            let bot_unit = Rect::from_min_max(pt(-0.76, 0.08), pt(0.76, 0.66));
+            for unit in [top_unit, bot_unit] {
+                painter.rect_stroke(
+                    unit,
+                    egui::CornerRadius::same(2),
+                    st,
+                    egui::StrokeKind::Middle,
+                );
+                let cy = unit.center().y;
+                painter.circle_filled(
+                    Pos2::new(c.x - s * 0.23, cy),
+                    (s * 0.068).max(1.15_f32),
+                    color,
+                );
+                painter.line_segment(
+                    [Pos2::new(c.x + s * 0.02, cy), Pos2::new(c.x + s * 0.25, cy)],
+                    st,
+                );
+            }
         }
         Icon::Plus => {
             painter.line_segment([pt(-0.54, 0.0), pt(0.54, 0.0)], st);

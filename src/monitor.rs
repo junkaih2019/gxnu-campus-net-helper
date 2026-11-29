@@ -1876,6 +1876,8 @@ mod tests {
                 Arc::new(|_, _| None),
                 Arc::new(|_| {}),
             )),
+            lab_vps: Arc::new(crate::lab_vps::LabVpsManager::new(Arc::new(|_, _| {}))),
+            latest_lab_vps: Arc::new(Mutex::new(Vec::new())),
             updater: Arc::new(crate::updater::UpdateManager::new(
                 dir.into(),
                 false,

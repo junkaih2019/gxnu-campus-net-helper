@@ -81,6 +81,12 @@ pub struct UiPrefs {
     pub home_traffic_split: f32,
     #[serde(default = "default_wide_split")]
     pub home_wide_split: f32,
+    /// 主页左卡是否优先展示「实验室服务器」（`None` 在已登记服务器时默认 `true`）。
+    #[serde(default)]
+    pub home_left_servers: Option<bool>,
+    /// 用户在「实验室服务器」自动发现卡片中手动点击忽略的本机 SSH 主机键列表。
+    #[serde(default)]
+    pub ignored_ssh_hosts: Vec<String>,
 }
 
 impl Default for UiPrefs {
@@ -94,6 +100,8 @@ impl Default for UiPrefs {
             home_mid_height: None,
             home_traffic_split: DEFAULT_TRAFFIC_SPLIT,
             home_wide_split: DEFAULT_WIDE_SPLIT,
+            home_left_servers: None,
+            ignored_ssh_hosts: Vec::new(),
         }
     }
 }
@@ -136,6 +144,10 @@ impl UiPrefs {
 
     pub fn effective_window_size(&self) -> [f32; 2] {
         self.window_size.unwrap_or(DEFAULT_WINDOW_SIZE)
+    }
+
+    pub fn effective_home_left_servers(&self, has_servers: bool) -> bool {
+        has_servers && self.home_left_servers.unwrap_or(true)
     }
 }
 
@@ -972,6 +984,8 @@ mod tests {
             home_mid_height: Some(90.0),
             home_traffic_split: 0.95,
             home_wide_split: 0.1,
+            home_left_servers: None,
+            ignored_ssh_hosts: Vec::new(),
         }
         .normalized();
         assert_eq!(wild.layout_version, CURRENT_LAYOUT_VERSION);

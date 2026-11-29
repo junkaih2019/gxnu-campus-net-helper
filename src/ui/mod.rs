@@ -9,10 +9,17 @@ mod logs;
 mod markdown;
 mod settings;
 mod theme;
+mod vps;
 mod widgets;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::rc::Rc;
+
+/// 已登记服务器 `IP -> 备注` 映射的共享只读缓存。
+type VpsRemarkMap = Rc<HashMap<String, String>>;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -25,11 +32,13 @@ use eframe::egui::{
 use crate::config::SettingsStore;
 use crate::credentials;
 use crate::ipc::{CheckResult, IpcClient, UiToDaemon, UpdateCheckResult};
+use crate::lab_vps::{VpsLogoutBlockReason, VpsOpFeedback};
 use crate::metrics_store::{SampleHistory, TelemetryPoint, TimeRange};
 use crate::models::{
-    MonitorSnapshot, MonitorState, SelfServiceState, Settings, TrafficSummary, UpdateState,
-    UpdateStatus,
+    LabVpsStatus, MonitorSnapshot, MonitorState, SelfServiceState, Settings, TrafficSummary,
+    UpdateState, UpdateStatus, VpsAuthMode, VpsNetState,
 };
+use crate::ssh_config::{self, DiscoveredSshHost};
 use crate::startup;
 
 use charts::TrafficViewMode;
@@ -51,6 +60,7 @@ const TITLEBAR_HEIGHT: f32 = 36.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppView {
     Home,
+    LabVps,
     Settings,
 }
 
@@ -258,11 +268,25 @@ pub struct GuardApp {
     ui_prefs: UiPrefs,
     window_size_dirty_since: Option<Instant>,
     view: AppView,
+    /// 上一帧实际绘制的页面，用于检测页面切换并清理旧页面浮层。
+    last_drawn_view: AppView,
     form: settings_page::SettingsForm,
+    vps_form: vps::LabVpsForm,
+    vps_statuses: HashMap<String, LabVpsStatus>,
+    vps_creds: HashMap<String, bool>,
+    vps_test_job: Option<Receiver<Result<String, String>>>,
+    vps_logout_confirm: Option<(String, String, String, String, VpsLogoutBlockReason)>,
+    vps_initial_probed: bool,
+    discovered_ssh_hosts: Vec<DiscoveredSshHost>,
+    pending_ssh_cache: RefCell<Option<(u64, Rc<[DiscoveredSshHost]>)>>,
+    vps_remarks_cache: RefCell<Option<(u64, VpsRemarkMap)>>,
+    home_ssh_prompt_dismissed: bool,
     account_creds: HashMap<String, bool>,
     account_menu_open: bool,
     account_menu_anchor: Option<Rect>,
     account_chip_clicked: bool,
+    home_vps_login_picker: Option<(String, Rect)>,
+    home_vps_picker_just_clicked: bool,
     logs_state: logs_page::LogsState,
     telemetry: SampleHistory,
     traffic: TrafficSummary,
@@ -319,6 +343,13 @@ impl GuardApp {
                 mock_creds || credentials::has_credential_for(&acc.id, &acc.student_id),
             );
         }
+        let mut vps_creds = HashMap::new();
+        for v in &deps.settings.lab_vps_list {
+            vps_creds.insert(
+                v.id.clone(),
+                mock_creds || credentials::has_vps_credential(&v.id, &v.ssh_user),
+            );
+        }
         let legacy_cred_account = if !mock_creds && deps.settings.accounts.is_empty() {
             credentials::load(credentials::LEGACY_CREDENTIAL_TARGET)
                 .ok()
@@ -354,12 +385,17 @@ impl GuardApp {
         let env_force_home = env_view
             .as_deref()
             .is_some_and(|v| v.eq_ignore_ascii_case("home"));
+        let env_open_vps = env_view
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("vps"));
         let env_open_settings = env_view
             .as_deref()
             .is_some_and(|v| v.eq_ignore_ascii_case("settings"))
             || env_tab.is_some();
         let view = if env_force_home {
             AppView::Home
+        } else if env_open_vps {
+            AppView::LabVps
         } else if needs_setup || env_open_settings {
             if needs_setup {
                 form.tab = settings_page::SettingsTab::Account;
@@ -389,6 +425,7 @@ impl GuardApp {
             .ok()
             .filter(|s| !s.trim().is_empty());
         let initial_traffic_view = TrafficViewMode::default_for_carrier(&deps.settings.carrier);
+        let discovered_ssh_hosts = ssh_config::discover_local_ssh_hosts();
         let mut app = Self {
             store: deps.store,
             settings: deps.settings,
@@ -399,11 +436,24 @@ impl GuardApp {
             ui_prefs,
             window_size_dirty_since: None,
             view,
+            last_drawn_view: view,
             form,
+            vps_form: vps::LabVpsForm::default(),
+            vps_statuses: HashMap::new(),
+            vps_creds,
+            vps_test_job: None,
+            vps_logout_confirm: None,
+            vps_initial_probed: false,
+            discovered_ssh_hosts,
+            pending_ssh_cache: RefCell::new(None),
+            vps_remarks_cache: RefCell::new(None),
+            home_ssh_prompt_dismissed: false,
             account_creds,
             account_menu_open: false,
             account_menu_anchor: None,
             account_chip_clicked: false,
+            home_vps_login_picker: None,
+            home_vps_picker_just_clicked: false,
             logs_state: logs_page::LogsState::default(),
             telemetry: deps.initial_telemetry.into(),
             traffic: deps.initial_traffic,
@@ -628,6 +678,527 @@ impl GuardApp {
                 acc.id.clone(),
                 mock_creds || credentials::has_credential_for(&acc.id, &acc.student_id),
             );
+        }
+        self.vps_creds.clear();
+        for v in &self.settings.lab_vps_list {
+            self.vps_creds.insert(
+                v.id.clone(),
+                mock_creds || credentials::has_vps_credential(&v.id, &v.ssh_user),
+            );
+        }
+    }
+
+    fn save_vps_profile(&mut self) {
+        let is_new = self.vps_form.editing_id.is_none();
+        let vps_id = self
+            .vps_form
+            .editing_id
+            .clone()
+            .unwrap_or_else(credentials::generate_vps_id);
+        let profile = match self.vps_form.to_draft_profile(vps_id.clone()) {
+            Ok(p) => p,
+            Err(err) => {
+                self.show_toast(err, true);
+                return;
+            }
+        };
+
+        let prev_user = self
+            .settings
+            .find_vps(&vps_id)
+            .map(|v| v.ssh_user.clone())
+            .unwrap_or_default();
+        let lookup_user = if prev_user.is_empty() {
+            profile.ssh_user.as_str()
+        } else {
+            prev_user.as_str()
+        };
+        let stored_cred = match credentials::load_for_vps(&vps_id, lookup_user) {
+            Ok(c) => c,
+            Err(err) => {
+                self.show_toast(format!("读取 SSH 凭据失败：{err}"), true);
+                return;
+            }
+        };
+
+        let entered_pwd = self.vps_form.ssh_password.clone();
+        if profile.auth_mode == VpsAuthMode::Password && entered_pwd.is_empty() {
+            let reusable = stored_cred.as_ref().is_some_and(|c| {
+                !c.password.is_empty()
+                    && (profile.ssh_user.is_empty() || c.username == profile.ssh_user)
+            });
+            if !reusable {
+                self.show_toast("使用密码认证时请输入该服务器的 SSH 登录密码", true);
+                return;
+            }
+        }
+
+        let clear_pwd = profile.auth_mode == VpsAuthMode::KeyOrConfig;
+        let mut next = self.settings.clone();
+        next.upsert_vps(profile.clone());
+
+        let tid = vps_id.clone();
+        if let Err(err) = self.store.save_vps_credential(
+            &next,
+            &vps_id,
+            &entered_pwd,
+            clear_pwd,
+            stored_cred.as_ref(),
+            |val| match val {
+                Some(cred) => credentials::save_for_vps(&tid, &cred.username, &cred.password),
+                None => credentials::delete_for_vps(&tid),
+            },
+        ) {
+            self.show_toast(format!("保存服务器失败：{err}"), true);
+            return;
+        }
+
+        self.settings = next.clone();
+        self.refresh_account_creds();
+        self.vps_form.open = false;
+        self.vps_form.editing_id = None;
+        self.vps_form.ssh_password.clear();
+        self.vps_form.show_password = false;
+        self.vps_form.test_note = None;
+
+        let disp = profile.display_name();
+        self.show_toast(
+            if is_new {
+                format!("已登记服务器「{disp}」，正在检测状态…")
+            } else {
+                format!("已更新服务器「{disp}」配置")
+            },
+            false,
+        );
+        self.request(
+            UiToDaemon::ReloadSettings {
+                start: false,
+                password_changed: false,
+                expected: next,
+            },
+            None,
+        );
+        self.request(
+            UiToDaemon::ProbeVps {
+                vps_id,
+                silent: true,
+            },
+            None,
+        );
+    }
+
+    fn delete_vps_profile(&mut self, vps_id: &str) {
+        let mut next = self.settings.clone();
+        let Some(removed) = next.remove_vps(vps_id) else {
+            return;
+        };
+        if let Err(err) = self.store.save_settings(&next) {
+            self.show_toast(format!("删除服务器失败：{err}"), true);
+            return;
+        }
+        let _ = credentials::delete_for_vps(vps_id);
+        self.settings = next.clone();
+        self.vps_statuses.remove(vps_id);
+        self.vps_creds.remove(vps_id);
+        if self.vps_form.editing_id.as_deref() == Some(vps_id) {
+            self.vps_form.open = false;
+            self.vps_form.editing_id = None;
+        }
+        if self
+            .vps_form
+            .account_picker
+            .as_ref()
+            .is_some_and(|(k, _)| k == vps_id)
+        {
+            self.vps_form.account_picker = None;
+        }
+        if self
+            .home_vps_login_picker
+            .as_ref()
+            .is_some_and(|(k, _)| k == vps_id)
+        {
+            self.home_vps_login_picker = None;
+        }
+        if self
+            .vps_logout_confirm
+            .as_ref()
+            .is_some_and(|c| c.0 == vps_id)
+        {
+            self.vps_logout_confirm = None;
+        }
+        self.show_toast(format!("已移除服务器「{}」", removed.display_name()), false);
+        self.request(
+            UiToDaemon::ReloadSettings {
+                start: false,
+                password_changed: false,
+                expected: next,
+            },
+            None,
+        );
+    }
+
+    fn bind_vps_account(&mut self, vps_id: &str, account_id: &str) {
+        let Some(mut target) = self.settings.find_vps(vps_id).cloned() else {
+            return;
+        };
+        if target.preferred_account_id == account_id {
+            return;
+        }
+        target.preferred_account_id = account_id.to_string();
+        let mut next = self.settings.clone();
+        next.upsert_vps(target);
+        if let Err(err) = self.store.save_settings(&next) {
+            self.show_toast(format!("保存服务器绑定账号失败：{err}"), true);
+            return;
+        }
+        self.settings = next.clone();
+        self.request(
+            UiToDaemon::ReloadSettings {
+                start: false,
+                password_changed: false,
+                expected: next,
+            },
+            None,
+        );
+    }
+
+    fn start_vps_draft_test(&mut self, ctx: &egui::Context) {
+        if self.vps_test_job.is_some() {
+            return;
+        }
+        let temp_id = self
+            .vps_form
+            .editing_id
+            .clone()
+            .unwrap_or_else(|| "draft".to_string());
+        let draft = match self.vps_form.to_draft_profile(temp_id.clone()) {
+            Ok(d) => d,
+            Err(err) => {
+                self.vps_form.test_note = Some((err.clone(), true));
+                self.show_toast(err, true);
+                return;
+            }
+        };
+        let ssh_pwd = if draft.auth_mode == VpsAuthMode::Password {
+            if !self.vps_form.ssh_password.is_empty() {
+                Some(self.vps_form.ssh_password.clone())
+            } else if let Some(existing_id) = &self.vps_form.editing_id {
+                credentials::load_for_vps(existing_id, &draft.ssh_user)
+                    .ok()
+                    .flatten()
+                    .map(|c| c.password)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if draft.auth_mode == VpsAuthMode::Password && ssh_pwd.as_deref().unwrap_or("").is_empty() {
+            let msg = "请先输入 SSH 登录密码后再测试连接".to_string();
+            self.vps_form.test_note = Some((msg.clone(), true));
+            self.show_toast(msg, true);
+            return;
+        }
+
+        self.vps_form.test_note = None;
+        let zone = self.settings.campus_zone;
+        let custom_url = self.settings.custom_portal_url.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint_ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("vps-draft-test".to_string())
+            .spawn(move || {
+                let res = crate::lab_vps::test_vps_connection_once(
+                    &draft,
+                    ssh_pwd.as_deref(),
+                    zone,
+                    &custom_url,
+                );
+                let _ = tx.send(res);
+                repaint_ctx.request_repaint();
+            });
+        self.vps_test_job = Some(rx);
+    }
+
+    /// 切换页面时收起所有依附于旧页面锚点的浮层，防止切回时在过期位置自动重新弹出。
+    fn on_view_changed(&mut self) {
+        self.home_vps_login_picker = None;
+        self.vps_form.account_picker = None;
+        self.vps_form.pending_delete = None;
+        self.account_menu_open = false;
+        self.recent_sessions_open = false;
+    }
+
+    /// 首页与 Server 页统一的「所选账号尚未保存密码」处理：
+    /// 跳转设置页并定位到该账号；若账号表单里正有其他账号的未保存修改，则保留草稿只提示，绝不静默覆盖。
+    fn prompt_account_password(&mut self, account_id: Option<&str>) {
+        let target = account_id.and_then(|id| self.settings.find_account(id).cloned());
+        match target {
+            Some(acc) => {
+                let lbl = self.settings.account_display_name(&acc);
+                let editing_other =
+                    self.form.editing_account_id.as_deref() != Some(acc.id.as_str());
+                if editing_other && self.form.is_account_draft_dirty(&self.settings) {
+                    self.show_toast(
+                        format!(
+                            "账号设置里还有未保存的修改，请先保存或还原后再为「{lbl}」填写密码"
+                        ),
+                        true,
+                    );
+                } else {
+                    if editing_other {
+                        self.form.load_account_draft(&acc);
+                    }
+                    self.show_toast(format!("请先为「{lbl}」保存密码后再登录服务器"), true);
+                }
+            }
+            None => self.show_toast("请先添加并保存校园网账号密码", true),
+        }
+        self.view = AppView::Settings;
+        self.form.tab = settings_page::SettingsTab::Account;
+    }
+
+    /// 本机 SSH 配置中尚未登记的候选服务器（按输入签名缓存，避免每帧克隆整张列表）。
+    fn pending_ssh_imports(&self) -> Rc<[DiscoveredSshHost]> {
+        let sig = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.discovered_ssh_hosts.len().hash(&mut h);
+            for d in &self.discovered_ssh_hosts {
+                (&d.alias, &d.hostname, d.port, &d.user).hash(&mut h);
+            }
+            for v in &self.settings.lab_vps_list {
+                (&v.host, v.ssh_port, &v.ssh_user).hash(&mut h);
+            }
+            self.ui_prefs.ignored_ssh_hosts.hash(&mut h);
+            h.finish()
+        };
+        if let Some((cached_sig, list)) = self.pending_ssh_cache.borrow().as_ref() {
+            if *cached_sig == sig {
+                return Rc::clone(list);
+            }
+        }
+        let list: Rc<[DiscoveredSshHost]> = ssh_config::filter_unregistered_hosts(
+            &self.discovered_ssh_hosts,
+            &self.settings.lab_vps_list,
+            &self.ui_prefs.ignored_ssh_hosts,
+        )
+        .into();
+        *self.pending_ssh_cache.borrow_mut() = Some((sig, Rc::clone(&list)));
+        list
+    }
+
+    /// 已登记服务器的 `IP -> 备注` 映射（按服务器配置与探测到的校园网 IP 签名缓存，避免主页每帧重建 HashMap）。
+    fn cached_vps_remarks(&self) -> VpsRemarkMap {
+        let sig = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for v in &self.settings.lab_vps_list {
+                (&v.id, &v.name, &v.host).hash(&mut h);
+                self.vps_statuses
+                    .get(&v.id)
+                    .map(|s| s.portal_ip.as_str())
+                    .hash(&mut h);
+            }
+            h.finish()
+        };
+        if let Some((cached_sig, map)) = self.vps_remarks_cache.borrow().as_ref() {
+            if *cached_sig == sig {
+                return Rc::clone(map);
+            }
+        }
+        let map = Rc::new(self.settings.vps_remarks_by_ip(Some(&self.vps_statuses)));
+        *self.vps_remarks_cache.borrow_mut() = Some((sig, Rc::clone(&map)));
+        map
+    }
+
+    fn import_discovered_ssh_hosts(&mut self, hosts: &[DiscoveredSshHost]) {
+        if hosts.is_empty() {
+            return;
+        }
+        let pref_acc = self.settings.active_account_id.clone();
+        let mut next = self.settings.clone();
+        let mut added_ids = Vec::with_capacity(hosts.len());
+        let mut first_name = String::new();
+
+        for h in hosts {
+            let mut id = credentials::generate_vps_id();
+            while next.find_vps(&id).is_some() || added_ids.contains(&id) {
+                id = credentials::generate_vps_id();
+            }
+            let profile = h.to_vps_profile(id.clone(), &pref_acc);
+            if first_name.is_empty() {
+                first_name = profile.display_name();
+            }
+            next.upsert_vps(profile);
+            added_ids.push(id);
+        }
+
+        if let Err(err) = self.store.save_settings(&next) {
+            self.show_toast(format!("导入 SSH 配置服务器失败：{err}"), true);
+            return;
+        }
+
+        self.settings = next.clone();
+        self.refresh_account_creds();
+        self.vps_form.open = false;
+        self.vps_form.editing_id = None;
+        self.vps_initial_probed = true;
+
+        let msg = if added_ids.len() == 1 {
+            format!("已从 SSH 配置加入「{first_name}」，正在检测校园网状态…")
+        } else {
+            format!(
+                "已从 SSH 配置一键加入 {} 台服务器，正在检测状态…",
+                added_ids.len()
+            )
+        };
+        self.show_toast(msg, false);
+        self.request(
+            UiToDaemon::ReloadSettings {
+                start: false,
+                password_changed: false,
+                expected: next,
+            },
+            None,
+        );
+        for id in added_ids {
+            self.request(
+                UiToDaemon::ProbeVps {
+                    vps_id: id,
+                    silent: true,
+                },
+                None,
+            );
+        }
+    }
+
+    fn ignore_discovered_ssh_host(&mut self, key: String) {
+        if !self.ui_prefs.ignored_ssh_hosts.contains(&key) {
+            self.ui_prefs.ignored_ssh_hosts.push(key);
+            theme::save_ui_prefs(&self.store.app_dir, &self.ui_prefs);
+        }
+    }
+
+    fn rescan_local_ssh_config(&mut self) {
+        self.ui_prefs.ignored_ssh_hosts.clear();
+        theme::save_ui_prefs(&self.store.app_dir, &self.ui_prefs);
+        self.discovered_ssh_hosts = ssh_config::discover_local_ssh_hosts();
+        self.home_ssh_prompt_dismissed = false;
+        let pending = self.pending_ssh_imports();
+        if pending.is_empty() {
+            if self.discovered_ssh_hosts.is_empty() {
+                self.show_toast("未在本机 ~/.ssh/config 中发现可导入的服务器", false);
+            } else {
+                self.show_toast("本机 ~/.ssh/config 中的服务器均已在列表中", false);
+            }
+        } else {
+            self.show_toast(
+                format!(
+                    "已在 ~/.ssh/config 中发现 {} 台未加入的服务器",
+                    pending.len()
+                ),
+                false,
+            );
+        }
+    }
+
+    fn draw_home_ssh_discovery_banner(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if self.home_ssh_prompt_dismissed || !self.settings.lab_vps_list.is_empty() {
+            return;
+        }
+        // 主页横幅仅主动提示校园网/局域网/组网内网服务器，避免普通同学的公网云主机被误提示（Server 页内仍展示全部候选）
+        let all_pending = self.pending_ssh_imports();
+        let pending: Vec<DiscoveredSshHost> = all_pending
+            .iter()
+            .filter(|h| h.is_campus_or_lan)
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let first = &pending[0];
+        let preview = if first.alias.eq_ignore_ascii_case(&first.hostname) {
+            first.summary_endpoint()
+        } else {
+            format!("{} ({})", first.alias, first.hostname)
+        };
+        let prompt_txt = if pending.len() == 1 {
+            format!("检测到本机 SSH 配置服务器：{preview}")
+        } else {
+            format!(
+                "检测到本机 SSH 配置中有 {} 台服务器（{} 等）",
+                pending.len(),
+                preview
+            )
+        };
+
+        let mut import_now = false;
+        let mut open_vps = false;
+        let mut dismiss = false;
+
+        egui::Frame::new()
+            .fill(p.accent_soft)
+            .stroke(Stroke::new(1.0_f32, p.accent_border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 26.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if icon_button(
+                            ui,
+                            p,
+                            Icon::Close,
+                            Vec2::splat(22.0),
+                            10.5,
+                            false,
+                            "不再在主页提示",
+                        )
+                        .clicked()
+                        {
+                            dismiss = true;
+                        }
+                        if pending.len() > 1 && secondary_button(ui, p, None, "挑选导入").clicked()
+                        {
+                            open_vps = true;
+                        }
+                        let btn_lbl = if pending.len() == 1 {
+                            "一键加入".to_string()
+                        } else {
+                            format!("一键全部加入 ({})", pending.len())
+                        };
+                        if primary_button(ui, p, Some(Icon::Plus), &btn_lbl).clicked() {
+                            import_now = true;
+                        }
+
+                        let rem_w = ui.available_width().max(80.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(rem_w, 24.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0;
+                                let (ic_r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                icons::paint(ui.painter(), ic_r, Icon::Server, p.accent);
+                                ui.add(
+                                    egui::Label::new(bold_text(&prompt_txt, 11.5, p.text))
+                                        .truncate(),
+                                );
+                            },
+                        );
+                    },
+                );
+            });
+        ui.add_space(8.0);
+
+        if dismiss {
+            self.home_ssh_prompt_dismissed = true;
+        } else if open_vps {
+            self.view = AppView::LabVps;
+        } else if import_now {
+            self.import_discovered_ssh_hosts(&pending);
+            self.view = AppView::LabVps;
         }
     }
 
@@ -1306,6 +1877,25 @@ impl GuardApp {
             }
         }
 
+        if let Some(rx) = &self.vps_test_job {
+            match rx.try_recv() {
+                Ok(Ok(summary)) => {
+                    self.vps_test_job = None;
+                    self.vps_form.test_note = Some((summary.clone(), false));
+                    self.show_toast(summary, false);
+                }
+                Ok(Err(err)) => {
+                    self.vps_test_job = None;
+                    self.vps_form.test_note = Some((err.clone(), true));
+                    self.show_toast(err, true);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.vps_test_job = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         let batch = self.ipc.inbox.take();
         for (id, result) in batch.replies {
             if let Some(pending) = self.pending.remove(&id) {
@@ -1373,6 +1963,11 @@ impl GuardApp {
             let snapshot = env.snapshot;
             self.traffic = env.traffic;
             self.self_service = env.self_service;
+            if !env.lab_vps.is_empty() {
+                for st in env.lab_vps {
+                    self.vps_statuses.insert(st.vps_id.clone(), st);
+                }
+            }
             if env.update.status != UpdateStatus::Idle
                 || self.update_state.status == UpdateStatus::Idle
             {
@@ -1408,6 +2003,31 @@ impl GuardApp {
                 self.latest = Some(snapshot);
             }
         }
+        if let Some(vps_list) = batch.lab_vps_statuses {
+            self.vps_statuses.clear();
+            for st in vps_list {
+                self.vps_statuses.insert(st.vps_id.clone(), st);
+            }
+        }
+        for fb in batch.lab_vps_feedback {
+            match fb {
+                VpsOpFeedback::Toast {
+                    message, is_error, ..
+                } => {
+                    self.show_toast(message, is_error);
+                }
+                VpsOpFeedback::ConfirmForceLogout {
+                    vps_id,
+                    vps_name,
+                    portal_ip,
+                    peer_account,
+                    reason,
+                } => {
+                    self.vps_logout_confirm =
+                        Some((vps_id, vps_name, portal_ip, peer_account, reason));
+                }
+            }
+        }
         if let Some(update) = batch.update {
             self.update_state = update;
         }
@@ -1435,12 +2055,12 @@ impl GuardApp {
         let has_upd = self
             .update_state
             .has_visible_update(&self.settings.skipped_update_version);
-        let left_skip = if self.view == AppView::Settings {
+        let left_skip = if self.view != AppView::Home {
             110.0
         } else {
             0.0
         };
-        let controls_w = if has_upd { 306.0 } else { 186.0 };
+        let controls_w = if has_upd { 378.0 } else { 258.0 };
         let drag_rect = Rect::from_min_max(
             Pos2::new(bar_rect.left() + left_skip, bar_rect.top()),
             Pos2::new(
@@ -1466,14 +2086,19 @@ impl GuardApp {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.add_space(10.0);
-            if self.view == AppView::Settings {
-                if draw_titlebar_chip_btn(ui, p, Icon::ArrowLeft, "返回主页", false, false)
-                    .clicked()
+            if self.view != AppView::Home {
+                if draw_titlebar_chip_btn(ui, p, Icon::ArrowLeft, "返回主页", false, None).clicked()
                 {
+                    self.vps_form.discovery_override = None;
                     self.view = AppView::Home;
                 }
                 ui.add_space(4.0);
-                ui.label(body_text("设置中心", 11.5, p.text_muted));
+                let view_title = match self.view {
+                    AppView::LabVps => "实验室服务器",
+                    AppView::Settings => "设置中心",
+                    AppView::Home => "",
+                };
+                ui.label(body_text(view_title, 11.5, p.text_muted));
             } else {
                 let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
                 ui.painter().image(
@@ -1569,9 +2194,16 @@ impl GuardApp {
                 } else {
                     "打开设置"
                 };
-                if draw_titlebar_chip_btn(ui, p, Icon::Settings, "设置", in_settings, dirty)
-                    .on_hover_text(settings_tip)
-                    .clicked()
+                if draw_titlebar_chip_btn(
+                    ui,
+                    p,
+                    Icon::Settings,
+                    "设置",
+                    in_settings,
+                    dirty.then_some(p.warn),
+                )
+                .on_hover_text(settings_tip)
+                .clicked()
                 {
                     self.account_menu_open = false;
                     if in_settings {
@@ -1581,6 +2213,59 @@ impl GuardApp {
                             self.form.tab = dirty_tab;
                         }
                         self.view = AppView::Settings;
+                    }
+                }
+
+                ui.add_space(4.0);
+                let in_vps = self.view == AppView::LabVps;
+                let any_vps_online = self.settings.lab_vps_list.iter().any(|v| {
+                    self.vps_statuses
+                        .get(&v.id)
+                        .is_some_and(|st| st.state == VpsNetState::Online)
+                });
+                let pending_ssh_cnt = if self.settings.lab_vps_list.is_empty()
+                    && self.vps_form.discovery_override != Some(false)
+                {
+                    self.pending_ssh_imports()
+                        .iter()
+                        .filter(|h| h.is_campus_or_lan)
+                        .count()
+                } else {
+                    0
+                };
+                let vps_dot = if any_vps_online {
+                    Some(p.ok)
+                } else if pending_ssh_cnt > 0 {
+                    Some(p.accent)
+                } else {
+                    None
+                };
+                let vps_tip = if in_vps {
+                    "返回主页".to_string()
+                } else if pending_ssh_cnt > 0 {
+                    format!("检测到本机 ~/.ssh/config 中有 {pending_ssh_cnt} 台服务器可一键加入")
+                } else if self.settings.lab_vps_list.is_empty() {
+                    "登记并一键登录实验室共享服务器校园网".to_string()
+                } else {
+                    format!(
+                        "实验室共享服务器（已登记 {} 台）",
+                        self.settings.lab_vps_list.len()
+                    )
+                };
+                if draw_titlebar_chip_btn(ui, p, Icon::Server, "Server", in_vps, vps_dot)
+                    .on_hover_text(vps_tip)
+                    .clicked()
+                {
+                    self.account_menu_open = false;
+                    if in_vps {
+                        self.vps_form.discovery_override = None;
+                        self.view = AppView::Home;
+                    } else {
+                        self.view = AppView::LabVps;
+                        if !self.vps_initial_probed && !self.settings.lab_vps_list.is_empty() {
+                            self.vps_initial_probed = true;
+                            self.request(UiToDaemon::ProbeAllVps { silent: true }, None);
+                        }
                     }
                 }
 
@@ -2034,6 +2719,279 @@ impl GuardApp {
         }
     }
 
+    fn draw_home_vps_login_popover(&mut self, ctx: &egui::Context, p: &Palette) {
+        if self.view != AppView::Home {
+            return;
+        }
+        let Some((vps_id, anchor)) = self.home_vps_login_picker.clone() else {
+            return;
+        };
+        if self.settings.accounts.is_empty() {
+            self.home_vps_login_picker = None;
+            return;
+        }
+        let Some(vps_profile) = self.settings.find_vps(&vps_id).cloned() else {
+            self.home_vps_login_picker = None;
+            return;
+        };
+        if self
+            .vps_statuses
+            .get(&vps_id)
+            .is_some_and(|s| s.state.is_busy() || s.state == crate::models::VpsNetState::Online)
+        {
+            self.home_vps_login_picker = None;
+            return;
+        }
+        // 主页卡片滚动后锚点会与按钮脱离：滚动即收起
+        if ctx.input(|i| i.raw_scroll_delta != egui::Vec2::ZERO) {
+            self.home_vps_login_picker = None;
+            return;
+        }
+
+        let pop_w = 252.0_f32;
+        let est_h = 72.0 + (self.settings.accounts.len() as f32) * 38.0;
+        let screen = ctx.screen_rect();
+        let x = (anchor.right() - pop_w)
+            .min(screen.right() - pop_w - 10.0)
+            .max(screen.left() + 10.0);
+        let y = if anchor.bottom() + 4.0 + est_h <= screen.bottom() - 10.0 {
+            anchor.bottom() + 4.0
+        } else {
+            (anchor.top() - est_h - 4.0).max(screen.top() + 38.0)
+        };
+
+        let shadow = match p.mode {
+            ThemeMode::Light => egui::Shadow {
+                offset: [0, 6],
+                blur: 18,
+                spread: 0,
+                color: with_alpha(egui::Color32::BLACK, 34),
+            },
+            ThemeMode::Dark => egui::Shadow {
+                offset: [0, 8],
+                blur: 22,
+                spread: 0,
+                color: with_alpha(egui::Color32::BLACK, 125),
+            },
+        };
+
+        let cur_id = self
+            .settings
+            .resolve_vps_account(&vps_profile)
+            .map(|a| a.id.clone())
+            .unwrap_or_default();
+        let vps_name = vps_profile.display_name();
+        let accounts = self.settings.accounts.clone();
+        let mut chosen_login: Option<(String, bool)> = None;
+        let mut open_manage = false;
+
+        let area_resp = egui::Area::new(egui::Id::new("home_vps_login_popover"))
+            .fixed_pos(Pos2::new(x, y))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.card)
+                    .stroke(Stroke::new(1.0_f32, p.border_strong))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(8, 8))
+                    .shadow(shadow)
+                    .show(ui, |ui| {
+                        let inner_w = pop_w - 16.0;
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing.y = 3.0;
+
+                        ui.horizontal(|ui| {
+                            ui.add_space(6.0);
+                            ui.label(bold_text(
+                                format!("选择账号登录「{vps_name}」"),
+                                11.2,
+                                p.text_secondary,
+                            ));
+                        });
+                        let top_sep = ui.allocate_space(Vec2::new(inner_w, 1.0)).1;
+                        ui.painter().line_segment(
+                            [top_sep.left_center(), top_sep.right_center()],
+                            Stroke::new(1.0_f32, p.divider),
+                        );
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("home_vps_acc_scroll")
+                            .max_height(210.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.set_width(inner_w);
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                for acc in &accounts {
+                                    let is_sel = acc.id == cur_id;
+                                    let has_cred =
+                                        self.account_creds.get(&acc.id).copied().unwrap_or(false);
+                                    let disp = self.settings.account_display_name(acc);
+                                    let carrier_lbl = carrier_label(&acc.carrier);
+
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(inner_w, 38.0),
+                                        Sense::click(),
+                                    );
+                                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                                    if is_sel {
+                                        ui.painter().rect(
+                                            rect,
+                                            CornerRadius::same(6),
+                                            p.accent_soft,
+                                            Stroke::new(1.0_f32, p.accent_border),
+                                            StrokeKind::Inside,
+                                        );
+                                    } else if resp.hovered() {
+                                        ui.painter().rect(
+                                            rect,
+                                            CornerRadius::same(6),
+                                            p.card_hover,
+                                            Stroke::new(1.0_f32, p.border),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
+
+                                    let ic_r = Rect::from_center_size(
+                                        Pos2::new(rect.left() + 14.0, rect.center().y),
+                                        Vec2::splat(12.0),
+                                    );
+                                    icons::paint(
+                                        ui.painter(),
+                                        ic_r,
+                                        if is_sel { Icon::Check } else { Icon::User },
+                                        if is_sel { p.ok } else { p.text_muted },
+                                    );
+
+                                    ui.painter().text(
+                                        Pos2::new(rect.left() + 28.0, rect.top() + 12.0),
+                                        egui::Align2::LEFT_CENTER,
+                                        &disp,
+                                        egui::FontId::new(11.6, crate::ui::theme::bold_family()),
+                                        p.text,
+                                    );
+                                    let sub =
+                                        format!("{} · {carrier_lbl}", acc.masked_student_id());
+                                    ui.painter().text(
+                                        Pos2::new(rect.left() + 28.0, rect.bottom() - 10.5),
+                                        egui::Align2::LEFT_CENTER,
+                                        sub,
+                                        egui::FontId::proportional(10.0),
+                                        if has_cred { p.text_muted } else { p.warn },
+                                    );
+
+                                    let right_tag = if !has_cred {
+                                        Some(("补密码", p.warn, p.warn_soft, p.warn_border))
+                                    } else if resp.hovered() {
+                                        Some(("登录", p.on_accent, p.accent, p.accent))
+                                    } else if is_sel {
+                                        Some(("上次", p.accent, p.accent_soft, p.accent_border))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((lbl, fg, sbg, sb)) = right_tag {
+                                        let tf =
+                                            egui::FontId::new(9.8, crate::ui::theme::bold_family());
+                                        let g =
+                                            ui.painter().layout_no_wrap(lbl.to_string(), tf, fg);
+                                        let pr = Rect::from_center_size(
+                                            Pos2::new(
+                                                rect.right() - 8.0 - (g.size().x + 10.0) * 0.5,
+                                                rect.center().y,
+                                            ),
+                                            Vec2::new(g.size().x + 10.0, 18.0),
+                                        );
+                                        ui.painter().rect(
+                                            pr,
+                                            CornerRadius::same(4),
+                                            sbg,
+                                            Stroke::new(1.0_f32, sb),
+                                            StrokeKind::Inside,
+                                        );
+                                        ui.painter().galley(
+                                            Pos2::new(
+                                                pr.center().x - g.size().x * 0.5,
+                                                pr.center().y - g.size().y * 0.5,
+                                            ),
+                                            g,
+                                            fg,
+                                        );
+                                    }
+
+                                    if resp.clicked() {
+                                        chosen_login = Some((acc.id.clone(), has_cred));
+                                    }
+                                }
+                            });
+
+                        let sep = ui.allocate_space(Vec2::new(inner_w, 1.0)).1;
+                        ui.painter().line_segment(
+                            [sep.left_center(), sep.right_center()],
+                            Stroke::new(1.0_f32, p.divider),
+                        );
+
+                        let (btn_rect, btn_resp) =
+                            ui.allocate_exact_size(Vec2::new(inner_w, 28.0), Sense::click());
+                        let btn_resp = btn_resp.on_hover_cursor(CursorIcon::PointingHand);
+                        if btn_resp.hovered() {
+                            ui.painter()
+                                .rect_filled(btn_rect, CornerRadius::same(6), p.subtle);
+                        }
+                        let plus_r = Rect::from_center_size(
+                            Pos2::new(btn_rect.left() + 14.0, btn_rect.center().y),
+                            Vec2::splat(11.0),
+                        );
+                        let lbl_c = if btn_resp.hovered() {
+                            p.accent
+                        } else {
+                            p.text_secondary
+                        };
+                        icons::paint(ui.painter(), plus_r, Icon::Plus, lbl_c);
+                        ui.painter().text(
+                            Pos2::new(btn_rect.left() + 28.0, btn_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "管理 / 添加账号…",
+                            egui::FontId::new(11.2, crate::ui::theme::bold_family()),
+                            lbl_c,
+                        );
+                        if btn_resp.clicked() {
+                            open_manage = true;
+                        }
+                    });
+            });
+
+        if let Some((acc_id, has_cred)) = chosen_login {
+            self.home_vps_login_picker = None;
+            if !has_cred {
+                self.prompt_account_password(Some(&acc_id));
+            } else {
+                self.bind_vps_account(&vps_id, &acc_id);
+                self.request(
+                    UiToDaemon::LoginVps {
+                        vps_id,
+                        account_id: acc_id,
+                    },
+                    None,
+                );
+            }
+        } else if open_manage {
+            self.home_vps_login_picker = None;
+            self.view = AppView::Settings;
+            self.form.tab = settings_page::SettingsTab::Account;
+        } else if !self.home_vps_picker_just_clicked {
+            let area_rect = area_resp.response.rect;
+            let dismiss = ctx.input(|i| {
+                i.key_pressed(egui::Key::Escape)
+                    || (i.pointer.primary_pressed()
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|pos| !area_rect.contains(pos) && !anchor.contains(pos)))
+            });
+            if dismiss {
+                self.home_vps_login_picker = None;
+            }
+        }
+    }
+
     fn draw_recent_sessions_popover(&mut self, ctx: &egui::Context, p: &Palette) {
         if self.view != AppView::Home || !self.recent_sessions_open {
             return;
@@ -2051,7 +3009,7 @@ impl GuardApp {
             return;
         }
 
-        let pop_w = 336.0_f32;
+        let pop_w = 362.0_f32;
         let est_h = 58.0 + (data.recent_sessions.len() as f32) * 26.0;
         let screen = ctx.screen_rect();
         let x = (anchor.right() - pop_w)
@@ -2081,6 +3039,7 @@ impl GuardApp {
         let mut close_clicked = false;
         let sessions = data.recent_sessions.clone();
         let local_ip = self.effective_campus_ip();
+        let vps_remarks = self.cached_vps_remarks();
 
         let area_resp = egui::Area::new(egui::Id::new("recent_sessions_popover"))
             .fixed_pos(Pos2::new(x, y))
@@ -2163,21 +3122,6 @@ impl GuardApp {
                                 p.text_secondary,
                             );
 
-                            let ip_c = if is_local_ip { p.ok } else { p.text };
-                            let ig = ui.painter().layout_no_wrap(
-                                rec.ip.clone(),
-                                egui::FontId::new(10.5, crate::ui::theme::bold_family()),
-                                ip_c,
-                            );
-                            ui.painter().galley(
-                                Pos2::new(
-                                    row_rect.left() + tg.size().x + 8.0,
-                                    cy - ig.size().y * 0.5,
-                                ),
-                                ig,
-                                ip_c,
-                            );
-
                             let right_txt = format!(
                                 "{} · {}",
                                 charts::format_duration_short(rec.duration_secs),
@@ -2188,8 +3132,66 @@ impl GuardApp {
                                 egui::FontId::proportional(10.5),
                                 p.text_muted,
                             );
+                            let right_x = row_rect.right() - rg.size().x;
+
+                            let ip_c = if is_local_ip { p.ok } else { p.text };
+                            let ip_x = row_rect.left() + tg.size().x + 8.0;
+                            let ig = ui.painter().layout_no_wrap(
+                                rec.ip.clone(),
+                                egui::FontId::new(10.5, crate::ui::theme::bold_family()),
+                                ip_c,
+                            );
                             ui.painter().galley(
-                                Pos2::new(row_rect.right() - rg.size().x, cy - rg.size().y * 0.5),
+                                Pos2::new(ip_x, cy - ig.size().y * 0.5),
+                                ig.clone(),
+                                ip_c,
+                            );
+
+                            if !is_local_ip {
+                                if let Some(vps_name) =
+                                    vps_remarks.get(&rec.ip).filter(|s| !s.is_empty())
+                                {
+                                    let pill_left = ip_x + ig.size().x + 5.0;
+                                    let avail_w = right_x - 6.0 - pill_left;
+                                    if avail_w >= 26.0 {
+                                        let short_lbl: String = if vps_name.chars().count() <= 8 {
+                                            vps_name.clone()
+                                        } else {
+                                            let mut s: String = vps_name.chars().take(7).collect();
+                                            s.push('…');
+                                            s
+                                        };
+                                        let pg = ui.painter().layout_no_wrap(
+                                            short_lbl,
+                                            egui::FontId::new(9.2, crate::ui::theme::bold_family()),
+                                            p.accent,
+                                        );
+                                        let pw = (pg.size().x + 8.0).min(avail_w);
+                                        let pr = Rect::from_min_size(
+                                            Pos2::new(pill_left, cy - 7.5),
+                                            Vec2::new(pw, 15.0),
+                                        );
+                                        ui.painter().rect(
+                                            pr,
+                                            CornerRadius::same(4),
+                                            p.accent_soft,
+                                            Stroke::new(1.0_f32, p.accent_border),
+                                            StrokeKind::Inside,
+                                        );
+                                        ui.painter().with_clip_rect(pr.shrink(2.0)).galley(
+                                            Pos2::new(
+                                                pr.center().x - pg.size().x * 0.5,
+                                                pr.center().y - pg.size().y * 0.5,
+                                            ),
+                                            pg,
+                                            p.accent,
+                                        );
+                                    }
+                                }
+                            }
+
+                            ui.painter().galley(
+                                Pos2::new(right_x, cy - rg.size().y * 0.5),
                                 rg,
                                 p.text_muted,
                             );
@@ -2462,6 +3464,126 @@ impl GuardApp {
             self.kicking_ips.insert(ip.clone());
             self.show_toast(format!("正在注销本机连接（{ip}）并暂停守护…"), false);
             self.request(UiToDaemon::KickDevice { ip, is_local: true }, None);
+        }
+    }
+
+    fn draw_vps_force_logout_modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some((vps_id, vps_name, portal_ip, peer_account, reason)) =
+            self.vps_logout_confirm.clone()
+        else {
+            return;
+        };
+
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("vps_force_logout_scrim"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                let alpha = if p.mode == ThemeMode::Dark { 145 } else { 105 };
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    egui::Color32::from_black_alpha(alpha),
+                );
+            });
+
+        let mut confirm = false;
+        let mut cancel = false;
+        ctx.input(|i| {
+            if i.key_pressed(egui::Key::Escape) {
+                cancel = true;
+            }
+        });
+
+        let ip_note = if portal_ip.is_empty() {
+            String::new()
+        } else {
+            format!("（{portal_ip}）")
+        };
+        let (title, body, primary_lbl) = match reason {
+            VpsLogoutBlockReason::OtherUserOnline => {
+                let detail = if peer_account.trim().is_empty() {
+                    format!(
+                        "服务器「{vps_name}」{ip_note}当前校园网已在线，但核对表明并非使用你的校园网账号登录（实验室其他同学可能正在联网跑任务）。\n\n为防止误断他人网络，已自动拦截注销。确定仍要在该服务器上强制下线校园网吗？"
+                    )
+                } else {
+                    format!(
+                        "服务器「{vps_name}」{ip_note}当前正由其他同学账号（{peer_account}）登录在线，实验室同学可能正在联网跑任务。\n\n为防止误断他人网络，已自动拦截注销。确定仍要在该服务器上强制下线校园网吗？"
+                    )
+                };
+                ("检测到服务器由其他同学登录", detail, "仍要强制注销")
+            }
+            VpsLogoutBlockReason::OwnershipUnverified => (
+                "暂无法核对在线账号归属",
+                format!(
+                    "服务器「{vps_name}」{ip_note}当前处于在线状态，但暂无法确认是否为本人账号登录。\n\n是否直接在该服务器上强制执行门户注销？"
+                ),
+                "强制注销",
+            ),
+        };
+
+        egui::Area::new(egui::Id::new("vps_force_logout_dialog"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Tooltip)
+            .show(ctx, |ui| {
+                let card_w = 408.0_f32.min((screen.width() - 36.0).max(280.0));
+                egui::Frame::new()
+                    .fill(p.card)
+                    .stroke(Stroke::new(1.2_f32, p.warn_border))
+                    .corner_radius(CornerRadius::same(12))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(90),
+                    })
+                    .inner_margin(egui::Margin::symmetric(18, 16))
+                    .show(ui, |ui| {
+                        ui.set_width(card_w);
+                        ui.spacing_mut().item_spacing.y = 10.0;
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 9.0;
+                            let (badge_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                            ui.painter().rect(
+                                badge_r,
+                                CornerRadius::same(8),
+                                p.warn_soft,
+                                Stroke::new(1.0_f32, p.warn_border),
+                                StrokeKind::Inside,
+                            );
+                            icons::paint(ui.painter(), badge_r.shrink(6.0), Icon::Shield, p.warn);
+                            ui.label(bold_text(title, 14.0, p.text));
+                        });
+
+                        ui.add(egui::Label::new(body_text(body, 12.0, p.text_secondary)).wrap());
+
+                        ui.add_space(4.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if primary_button(ui, p, Some(Icon::Pause), primary_lbl).clicked() {
+                                confirm = true;
+                            }
+                            if secondary_button(ui, p, None, "取消").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+            });
+
+        if cancel {
+            self.vps_logout_confirm = None;
+        } else if confirm {
+            self.vps_logout_confirm = None;
+            self.request(
+                UiToDaemon::LogoutVps {
+                    vps_id,
+                    force: true,
+                },
+                None,
+            );
         }
     }
 
@@ -2855,10 +3977,13 @@ impl eframe::App for GuardApp {
         }
         self.trimmed_while_idle = false;
 
+        let vps_busy = self.vps_statuses.values().any(|s| s.state.is_busy());
         let fast_refresh = !self.pending.is_empty()
             || !self.kicking_ips.is_empty()
             || self.preverify_job.is_some()
             || self.gateway_probe_job.is_some()
+            || self.vps_test_job.is_some()
+            || vps_busy
             || self.toast.is_some()
             || matches!(
                 self.update_state.status,
@@ -2881,6 +4006,10 @@ impl eframe::App for GuardApp {
         self.handle_zoom_shortcuts(ctx);
         self.track_window_size(ctx);
         handle_window_resize(ctx);
+        if self.view != self.last_drawn_view {
+            self.on_view_changed();
+            self.last_drawn_view = self.view;
+        }
 
         // 1. 36px 原生极简无边框标题栏
         egui::TopBottomPanel::top("custom_titlebar")
@@ -2905,14 +4034,29 @@ impl eframe::App for GuardApp {
                         self.draw_status_ribbon(ui, &p);
                         ui.add_space(10.0);
 
+                        // 若本机 ~/.ssh/config 存在尚未登记的服务器，提供单行一键导入提示
+                        self.draw_home_ssh_discovery_banner(ui, &p);
+
                         let show_self_service = self.ui_prefs.show_home_traffic;
+                        let show_servers_left = self
+                            .ui_prefs
+                            .effective_home_left_servers(!self.settings.lab_vps_list.is_empty());
+                        if show_self_service
+                            && show_servers_left
+                            && !self.vps_initial_probed
+                            && !self.settings.lab_vps_list.is_empty()
+                        {
+                            self.vps_initial_probed = true;
+                            self.request(UiToDaemon::ProbeAllVps { silent: true }, None);
+                        }
                         let campus_ip = self.effective_campus_ip();
                         let is_online = self.state() == Some(MonitorState::Online);
                         let login_rejected = self.latest.as_ref().and_then(|s| s.reason)
                             == Some(crate::models::DisconnectReason::LoginRejected);
 
-                        // Tier 2: 账号流量 + 在线设备双卡（可左右拖拽分栏，上下可由底部分隔条调节高度）
+                        // Tier 2: 左卡（实验室服务器 / 账号流量一键切换） + 右卡（在线设备）双卡
                         self.recent_sessions_clicked = false;
+                        self.home_vps_picker_just_clicked = false;
                         let mut ss_h_opt: Option<(f32, f32, f32)> = None;
                         if show_self_service {
                             let avail_h = ui.available_height().max(340.0);
@@ -2930,6 +4074,17 @@ impl eframe::App for GuardApp {
                                 .floor();
                             ss_h_opt = Some((ss_h, min_ss, max_ss));
 
+                            let vps_remarks = self.cached_vps_remarks();
+                            let open_picker_vid = self
+                                .home_vps_login_picker
+                                .as_ref()
+                                .map(|(vid, _)| vid.clone());
+                            let vps_ctx = charts::HomeVpsContext {
+                                show_servers_left,
+                                login_menu_vps_id: open_picker_vid.as_deref(),
+                                settings: &self.settings,
+                                statuses: &self.vps_statuses,
+                            };
                             let actions = charts::draw_self_service_row(
                                 ui,
                                 &p,
@@ -2940,14 +4095,73 @@ impl eframe::App for GuardApp {
                                 is_online,
                                 login_rejected,
                                 &self.kicking_ips,
+                                &vps_remarks,
+                                &vps_ctx,
                                 self.recent_sessions_open,
                                 &mut self.ui_prefs.home_traffic_split,
                                 ss_h,
                             );
                             self.recent_sessions_anchor = actions.recent_sessions_anchor;
+                            if let (Some((_, cur_rect)), Some(new_rect)) = (
+                                self.home_vps_login_picker.as_mut(),
+                                actions.active_vps_login_anchor,
+                            ) {
+                                *cur_rect = new_rect;
+                            }
                             if actions.toggle_recent_sessions {
                                 self.recent_sessions_clicked = true;
                                 self.recent_sessions_open = !self.recent_sessions_open;
+                            }
+                            if let Some((vid, rect)) = actions.open_vps_login_menu {
+                                self.home_vps_picker_just_clicked = true;
+                                if self
+                                    .home_vps_login_picker
+                                    .as_ref()
+                                    .is_some_and(|(cur, _)| cur == &vid)
+                                {
+                                    self.home_vps_login_picker = None;
+                                } else {
+                                    self.home_vps_login_picker = Some((vid, rect));
+                                }
+                            }
+                            if actions.toggle_left_servers {
+                                let next_mode = !show_servers_left;
+                                self.ui_prefs.home_left_servers = Some(next_mode);
+                                theme::save_ui_prefs(&self.store.app_dir, &self.ui_prefs);
+                                if next_mode
+                                    && !self.vps_initial_probed
+                                    && !self.settings.lab_vps_list.is_empty()
+                                {
+                                    self.vps_initial_probed = true;
+                                    self.request(UiToDaemon::ProbeAllVps { silent: true }, None);
+                                }
+                            }
+                            if actions.probe_all_vps {
+                                self.show_toast("正在检测全部实验室服务器状态…", false);
+                                self.request(UiToDaemon::ProbeAllVps { silent: true }, None);
+                            }
+                            if let Some(vid) = actions.logout_vps {
+                                self.request(
+                                    UiToDaemon::LogoutVps {
+                                        vps_id: vid,
+                                        force: false,
+                                    },
+                                    None,
+                                );
+                            }
+                            if actions.open_vps_page {
+                                self.vps_form.discovery_override = None;
+                                self.view = AppView::LabVps;
+                                if !self.vps_initial_probed
+                                    && !self.settings.lab_vps_list.is_empty()
+                                {
+                                    self.vps_initial_probed = true;
+                                    self.request(UiToDaemon::ProbeAllVps { silent: true }, None);
+                                }
+                            }
+                            if actions.open_account_settings {
+                                self.view = AppView::Settings;
+                                self.form.tab = settings_page::SettingsTab::Account;
                             }
                             if actions.split_changed {
                                 self.window_size_dirty_since = Some(Instant::now());
@@ -3012,7 +4226,101 @@ impl eframe::App for GuardApp {
                         );
                     });
                 self.draw_account_switcher_popover(ctx, &p);
+                self.draw_home_vps_login_popover(ctx, &p);
                 self.draw_recent_sessions_popover(ctx, &p);
+            }
+            AppView::LabVps => {
+                let mut vps_actions = vps::LabVpsActions::default();
+                let testing_draft = self.vps_test_job.is_some();
+                let unregistered_ssh = self.pending_ssh_imports();
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 10,
+                        bottom: 10,
+                    }))
+                    .show(ctx, |ui| {
+                        vps_actions = vps::draw_vps_view(
+                            ctx,
+                            ui,
+                            &p,
+                            &mut self.vps_form,
+                            &self.settings,
+                            &self.vps_statuses,
+                            &self.vps_creds,
+                            &self.account_creds,
+                            &self.self_service,
+                            &unregistered_ssh,
+                            testing_draft,
+                        );
+                    });
+
+                if let Some((srv_name, cmd)) = vps_actions.copy_ssh_cmd {
+                    ctx.copy_text(cmd.clone());
+                    self.show_toast(format!("已复制「{srv_name}」SSH 命令：{cmd}"), false);
+                }
+
+                if let Some(cand) = vps_actions.import_ssh_host {
+                    self.import_discovered_ssh_hosts(&[cand]);
+                } else if vps_actions.import_all_ssh_hosts {
+                    self.import_discovered_ssh_hosts(&unregistered_ssh);
+                }
+                if let Some(ignore_key) = vps_actions.ignore_ssh_host {
+                    self.ignore_discovered_ssh_host(ignore_key);
+                }
+                if vps_actions.rescan_ssh_config {
+                    self.rescan_local_ssh_config();
+                }
+
+                if vps_actions.save_vps {
+                    self.save_vps_profile();
+                }
+                if vps_actions.test_draft {
+                    self.start_vps_draft_test(ctx);
+                }
+                if let Some(id) = vps_actions.delete_vps {
+                    self.delete_vps_profile(&id);
+                }
+                if let Some((vid, aid)) = vps_actions.bind_account {
+                    self.bind_vps_account(&vid, &aid);
+                }
+                if vps_actions.probe_all {
+                    self.show_toast("正在检测全部实验室服务器状态…", false);
+                    self.request(UiToDaemon::ProbeAllVps { silent: true }, None);
+                }
+                if let Some(vid) = vps_actions.probe_one {
+                    self.request(
+                        UiToDaemon::ProbeVps {
+                            vps_id: vid,
+                            silent: false,
+                        },
+                        None,
+                    );
+                }
+                if let Some((vid, aid)) = vps_actions.login_vps {
+                    self.request(
+                        UiToDaemon::LoginVps {
+                            vps_id: vid,
+                            account_id: aid,
+                        },
+                        None,
+                    );
+                }
+                if let Some(vid) = vps_actions.logout_vps {
+                    self.request(
+                        UiToDaemon::LogoutVps {
+                            vps_id: vid,
+                            force: false,
+                        },
+                        None,
+                    );
+                }
+                if let Some(acc_id) = vps_actions.need_password_for.take() {
+                    self.prompt_account_password(Some(&acc_id));
+                } else if vps_actions.open_account_settings {
+                    self.prompt_account_password(None);
+                }
             }
             AppView::Settings => {
                 let saving = self
@@ -3117,6 +4425,7 @@ impl eframe::App for GuardApp {
 
         self.draw_campus_vpn_modal(ctx, &p);
         self.draw_local_kick_modal(ctx, &p);
+        self.draw_vps_force_logout_modal(ctx, &p);
         self.draw_update_modal(ctx, &p);
         self.draw_toast(ctx, &p);
 
@@ -3178,12 +4487,12 @@ fn draw_titlebar_chip_btn(
     icon: Icon,
     label: &str,
     active: bool,
-    dot: bool,
+    dot_color: Option<egui::Color32>,
 ) -> egui::Response {
     let font = egui::FontId::new(11.5, crate::ui::theme::bold_family());
     let fg = if active { p.accent } else { p.text_secondary };
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
-    let w = 8.0 + 13.0 + 5.0 + galley.size().x + 8.0 + if dot { 8.0 } else { 0.0 };
+    let w = 8.0 + 13.0 + 5.0 + galley.size().x + 8.0 + if dot_color.is_some() { 8.0 } else { 0.0 };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 25.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if active || resp.hovered() {
@@ -3222,9 +4531,9 @@ fn draw_titlebar_chip_btn(
         galley,
         text_color,
     );
-    if dot {
+    if let Some(dc) = dot_color {
         ui.painter()
-            .circle_filled(Pos2::new(rect.right() - 7.0, cy), 3.0, p.warn);
+            .circle_filled(Pos2::new(rect.right() - 7.0, cy), 3.0, dc);
     }
     resp
 }
@@ -3518,11 +4827,24 @@ mod workflow_tests {
                 ui_prefs: UiPrefs::default(),
                 window_size_dirty_since: None,
                 view: AppView::Settings,
+                last_drawn_view: AppView::Settings,
                 form,
+                vps_form: vps::LabVpsForm::default(),
+                vps_statuses: HashMap::new(),
+                vps_creds: HashMap::new(),
+                vps_test_job: None,
+                vps_logout_confirm: None,
+                vps_initial_probed: false,
+                discovered_ssh_hosts: Vec::new(),
+                pending_ssh_cache: RefCell::new(None),
+                vps_remarks_cache: RefCell::new(None),
+                home_ssh_prompt_dismissed: false,
                 account_creds: HashMap::new(),
                 account_menu_open: false,
                 account_menu_anchor: None,
                 account_chip_clicked: false,
+                home_vps_login_picker: None,
+                home_vps_picker_just_clicked: false,
                 logs_state: logs_page::LogsState::default(),
                 telemetry: SampleHistory::default(),
                 traffic: TrafficSummary::default(),

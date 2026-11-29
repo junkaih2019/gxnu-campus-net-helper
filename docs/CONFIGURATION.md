@@ -8,10 +8,12 @@
 | :--- | :--- |
 | `config.json` | 多账号配置列表（含备注名、学号、运营商、月流量上限）、活跃账号 ID 及监控与通知参数 |
 | Windows 凭据 `GXNUCampusLogin/v5/<账号ID>` | 按账号 ID 独立隔离保存的 DPAPI 加密密码（读取时自动兼容旧版 `GXNUCampusLogin/v4`） |
+| Windows 凭据 `GXNUCampusLogin/vps/<服务器ID>` | 实验室服务器在密码认证模式下独立隔离保存的 SSH 加密密码 |
 | `logs\app.log`（及 `.1` ~ `.5`） | 原始结构化运行日志，单文件上限 2 MB、保留 5 份轮转 |
 | `metrics.jsonl` | 最近 48 小时（上限 5000 条）通断与诊断遥测记录；首次启动自动从 `app.log` 回填历史 |
-| `traffic.json` | 按账号与日期记录的近 90 天物理网卡增量流量统计 |
-| `ui_prefs.json` | 界面偏好（浅/深色主题、缩放比例、窗口大小、是否展示主页流量卡与分隔条比例） |
+| `traffic.json` | 按本机加盐脱敏账号指纹（`fp1:`）与日期记录的近 90 天物理网卡增量流量统计（旧明文桶启动自动无损迁移） |
+| `bill_usage_cache.json` | 自助服务当月上网明细的增量水位线与各终端 IP 汇总流量缓存（仅含加盐脱敏指纹，跨月自动清理） |
+| `ui_prefs.json` | 界面偏好（浅/深色主题、缩放比例、窗口大小、主页卡片布局模式与分隔条比例） |
 | `update_cache.json` | 自动更新最近检查时间戳与远端新版本元数据缓存 |
 | `daemon.json` | 轻守护进程运行期间的本地 IPC 端口与会话令牌（退出时自动清理） |
 
@@ -52,6 +54,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `accounts` | array | — | `[]` | 多账号配置列表，每项包含 `id`、`remark`（备注名，留空且同一学号配置多出口时自动按出口名称显示）、`student_id`、`carrier`（`"0"` 校园网 / `"1"` 中国电信 / `"2"` 中国联通 / `"3"` 中国移动 / `"4"` 广电网络）、`monthly_quota_gb`；同一学号修改密码时自动同步该学号下其余出口的加密凭据；旧版单账号配置启动时自动迁入 |
 | `active_account_id` | string | — | `""` | 当前活跃账号的 `id` |
+| `lab_vps_list` | array | — | `[]` | 已登记的实验室共享服务器列表（含 `id`、`name`、`host`、`ssh_port`、`ssh_user`、`auth_mode`、`identity_file`、`preferred_account_id`） |
 | `student_id` / `carrier` / `monthly_quota_gb` | — | — | — | 当前活跃账号的镜像字段（向后兼容旧版配置） |
 | `check_interval` | integer | `10` ~ `3600` | `30` | 在线巡检间隔（秒） |
 | `heartbeat_interval` | integer | `60` ~ `86400` | `600` | 持续在线时写入 `[HEALTH_CHECK]` 心跳日志的间隔（秒，界面按分钟展示） |

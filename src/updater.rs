@@ -2037,6 +2037,7 @@ impl UpdateManager {
         let meta = load_persisted_meta(&app_dir);
         let initial_release = meta
             .cached_release
+            .filter(|_| auto_enabled)
             .filter(|r| is_newer_stable_version(CURRENT_VERSION, &r.version))
             .map(|mut r| {
                 r.notes = normalize_release_notes(&r.notes);
@@ -2585,10 +2586,10 @@ mod tests {
         assert_eq!(direct_only[0].0, RouteKind::Direct);
 
         // 本地回环端口未监听时，200ms 内直接跳过死代理仅留直连
-        let dead_port = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        // 选取非动态端口段（避开 49152..65535 并发测试 `127.0.0.1:0` 瞬时复用竞争）
+        let dead_port = (39150u16..39250)
+            .find(|&p| TcpListener::bind(("127.0.0.1", p)).is_ok())
+            .expect("free loopback port outside ephemeral range");
         let dead_proxy = format!("http://127.0.0.1:{dead_port}");
         let start = Instant::now();
         let skipped = build_dedup_routes(

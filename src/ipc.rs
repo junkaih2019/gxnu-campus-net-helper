@@ -15,7 +15,10 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::{MonitorSnapshot, SelfServiceState, Settings, TrafficSummary, UpdateState};
+use crate::lab_vps::VpsOpFeedback;
+use crate::models::{
+    LabVpsStatus, MonitorSnapshot, SelfServiceState, Settings, TrafficSummary, UpdateState,
+};
 
 const ENDPOINT_FILE: &str = "daemon.json";
 
@@ -41,6 +44,8 @@ pub struct SnapshotEnvelope {
     pub self_service: SelfServiceState,
     #[serde(default)]
     pub update: UpdateState,
+    #[serde(default)]
+    pub lab_vps: Vec<LabVpsStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +63,11 @@ pub enum DaemonToUi {
         ip: String,
         is_local: bool,
         result: Result<(), String>,
+    },
+    LabVpsUpdate {
+        statuses: Vec<LabVpsStatus>,
+        #[serde(default)]
+        feedback: Option<VpsOpFeedback>,
     },
     UpdateState(Box<UpdateState>),
     OpenAccountSettings,
@@ -78,6 +88,25 @@ pub enum UiToDaemon {
     KickDevice {
         ip: String,
         is_local: bool,
+    },
+    ProbeVps {
+        vps_id: String,
+        #[serde(default)]
+        silent: bool,
+    },
+    ProbeAllVps {
+        #[serde(default)]
+        silent: bool,
+    },
+    LoginVps {
+        vps_id: String,
+        #[serde(default)]
+        account_id: String,
+    },
+    LogoutVps {
+        vps_id: String,
+        #[serde(default)]
+        force: bool,
     },
     CheckUpdate {
         manual: bool,
@@ -272,6 +301,13 @@ impl IpcServer {
             });
     }
 
+    pub fn broadcast_lab_vps(&self, statuses: Vec<LabVpsStatus>, feedback: Option<VpsOpFeedback>) {
+        self.subscribers
+            .lock()
+            .unwrap()
+            .broadcast(DaemonToUi::LabVpsUpdate { statuses, feedback });
+    }
+
     pub fn broadcast_update_state(&self, state: UpdateState) {
         self.subscribers
             .lock()
@@ -311,10 +347,17 @@ impl Drop for IpcServer {
     }
 }
 
-fn read_command(
-    reader: &mut BufReader<TcpStream>,
-    line: &mut String,
-) -> io::Result<Option<ClientFrame>> {
+/// 守护进程读到的一帧客户端消息：
+/// 新版界面可能携带旧版守护进程尚不认识的命令，此时仅对该请求回复「不支持」，绝不断开整条 IPC 连接。
+enum InboundFrame {
+    Frame(ClientFrame),
+    Unsupported { id: u64 },
+}
+
+const UNSUPPORTED_COMMAND_MSG: &str =
+    "后台守护进程版本较旧，暂不支持该操作；请右键托盘图标退出后重新打开助手完成升级";
+
+fn read_command<R: BufRead>(reader: &mut R, line: &mut String) -> io::Result<Option<InboundFrame>> {
     line.clear();
     const MAX_FRAME: u64 = 64 * 1024;
     let n = reader.by_ref().take(MAX_FRAME).read_line(line)?;
@@ -327,7 +370,20 @@ fn read_command(
             "incomplete IPC frame",
         ));
     }
-    Ok(Some(serde_json::from_str(line.trim())?))
+    let text = line.trim();
+    match serde_json::from_str::<ClientFrame>(text) {
+        Ok(frame) => Ok(Some(InboundFrame::Frame(frame))),
+        Err(err) => {
+            let value: serde_json::Value = serde_json::from_str(text)?;
+            let request_id = (value.get("cmd").and_then(|c| c.as_str()) == Some("Request"))
+                .then(|| value.get("id").and_then(|id| id.as_u64()))
+                .flatten();
+            match request_id {
+                Some(id) => Ok(Some(InboundFrame::Unsupported { id })),
+                None => Err(err.into()),
+            }
+        }
+    }
 }
 
 fn handle_client<F>(
@@ -343,7 +399,7 @@ where
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     match read_command(&mut reader, &mut line)? {
-        Some(ClientFrame::Hello { token }) if token == expected_token => {}
+        Some(InboundFrame::Frame(ClientFrame::Hello { token })) if token == expected_token => {}
         _ => return Ok(()),
     }
     reader.get_ref().set_read_timeout(None)?;
@@ -363,12 +419,17 @@ where
             let _ = writer.shutdown(Shutdown::Both);
         });
     if send_thread.is_ok() {
-        while let Ok(Some(ClientFrame::Request {
-            id: request_id,
-            command,
-        })) = read_command(&mut reader, &mut line)
-        {
-            let result = on_command(*command);
+        loop {
+            let (request_id, result) = match read_command(&mut reader, &mut line) {
+                Ok(Some(InboundFrame::Frame(ClientFrame::Request {
+                    id: request_id,
+                    command,
+                }))) => (request_id, on_command(*command)),
+                Ok(Some(InboundFrame::Unsupported { id: request_id })) => {
+                    (request_id, Err(UNSUPPORTED_COMMAND_MSG.to_string()))
+                }
+                _ => break,
+            };
             let mut line = serde_json::to_string(&DaemonToUi::CommandResult {
                 id: request_id,
                 result,
@@ -638,6 +699,29 @@ mod tests {
     use super::*;
     use crate::models::{MonitorSnapshot, MonitorState};
 
+    #[test]
+    fn unknown_command_from_newer_ui_is_answered_without_dropping_the_connection() {
+        let frames = concat!(
+            r#"{"cmd":"Request","id":7,"command":{"FutureCommandFromNewUi":{"x":1}}}"#,
+            "\n",
+            r#"{"cmd":"Hello","token":"abc"}"#,
+            "\n",
+            "not json\n",
+        );
+        let mut reader = io::Cursor::new(frames.as_bytes().to_vec());
+        let mut line = String::new();
+        assert!(matches!(
+            read_command(&mut reader, &mut line),
+            Ok(Some(InboundFrame::Unsupported { id: 7 }))
+        ));
+        assert!(matches!(
+            read_command(&mut reader, &mut line),
+            Ok(Some(InboundFrame::Frame(ClientFrame::Hello { ref token }))) if token == "abc"
+        ));
+        assert!(read_command(&mut reader, &mut line).is_err());
+        assert!(matches!(read_command(&mut reader, &mut line), Ok(None)));
+    }
+
     fn socket_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let first = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -683,6 +767,7 @@ mod tests {
             active_account_id: String::new(),
             self_service: SelfServiceState::default(),
             update: UpdateState::default(),
+            lab_vps: Vec::new(),
         });
         let ep = server.endpoint();
         let mut client = IpcClient::connect(ep.port, &ep.token).unwrap();
@@ -815,6 +900,7 @@ mod tests {
                     ..Default::default()
                 },
                 update: UpdateState::default(),
+                lab_vps: Vec::new(),
             }))
         };
         let update_msg = |status, downloaded_bytes, message: &str| {
@@ -944,6 +1030,7 @@ mod tests {
                 current_version: "0.2.6".into(),
                 ..Default::default()
             },
+            lab_vps: Vec::new(),
         });
 
         let write_endpoint = |version: &str| {

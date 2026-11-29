@@ -67,9 +67,23 @@ pub struct HomeVisualActions {
     pub kick_device: Option<(String, bool)>,
     pub toggle_recent_sessions: bool,
     pub recent_sessions_anchor: Option<Rect>,
+    pub toggle_left_servers: bool,
+    pub open_vps_login_menu: Option<(String, Rect)>,
+    pub active_vps_login_anchor: Option<Rect>,
+    pub probe_all_vps: bool,
+    pub logout_vps: Option<String>,
+    pub open_vps_page: bool,
+    pub open_account_settings: bool,
 }
 
-/// Tier 2：账号流量（左） + 在线设备（右）双栏卡片（可左右拖拽调整比例）。
+pub struct HomeVpsContext<'a> {
+    pub show_servers_left: bool,
+    pub login_menu_vps_id: Option<&'a str>,
+    pub settings: &'a crate::models::Settings,
+    pub statuses: &'a std::collections::HashMap<String, crate::models::LabVpsStatus>,
+}
+
+/// Tier 2：左卡（实验室服务器 或 账号流量，支持一键切换） + 右卡（在线设备）双栏卡片。
 #[allow(clippy::too_many_arguments)]
 pub fn draw_self_service_row(
     ui: &mut egui::Ui,
@@ -81,6 +95,8 @@ pub fn draw_self_service_row(
     is_monitor_online: bool,
     login_rejected: bool,
     kicking_ips: &std::collections::HashSet<String>,
+    vps_remarks: &std::collections::HashMap<String, String>,
+    vps_ctx: &HomeVpsContext<'_>,
     recent_sessions_open: bool,
     split_ratio: &mut f32,
     target_height: f32,
@@ -95,6 +111,7 @@ pub fn draw_self_service_row(
         .clamp(min_left, (usable_w - min_right).max(min_left))
         .floor();
     let right_w = (usable_w - left_w).max(min_right);
+    let has_servers = !vps_ctx.settings.lab_vps_list.is_empty();
 
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -103,19 +120,34 @@ pub fn draw_self_service_row(
             Vec2::new(left_w, target_height),
             egui::Layout::top_down(egui::Align::LEFT),
             |ui| {
-                let (refresh, changed) = draw_account_traffic_card(
-                    ui,
-                    p,
-                    self_service,
-                    local_traffic,
-                    view_mode,
-                    target_height,
-                );
-                if refresh {
-                    actions.refresh_self_service = true;
-                }
-                if changed {
-                    actions.traffic_view_changed = true;
+                if vps_ctx.show_servers_left && has_servers {
+                    draw_home_lab_servers_card(
+                        ui,
+                        p,
+                        self_service,
+                        vps_ctx,
+                        target_height,
+                        &mut actions,
+                    );
+                } else {
+                    let (refresh, changed, to_servers) = draw_account_traffic_card(
+                        ui,
+                        p,
+                        self_service,
+                        local_traffic,
+                        view_mode,
+                        has_servers,
+                        target_height,
+                    );
+                    if refresh {
+                        actions.refresh_self_service = true;
+                    }
+                    if changed {
+                        actions.traffic_view_changed = true;
+                    }
+                    if to_servers {
+                        actions.toggle_left_servers = true;
+                    }
                 }
             },
         );
@@ -141,6 +173,7 @@ pub fn draw_self_service_row(
                     is_monitor_online,
                     login_rejected,
                     kicking_ips,
+                    vps_remarks,
                     recent_sessions_open,
                     target_height,
                 );
@@ -161,17 +194,19 @@ pub fn draw_self_service_row(
     actions
 }
 
-/// 左卡：账号流量（单圆环 + 清晰数据与口径说明，支持「运营商 / 校园网」一键切换）。
+/// 左卡：账号流量（单圆环 + 清晰数据与口径说明，支持「运营商 / 校园网」一键切换，并可切回服务器快捷卡）。
 fn draw_account_traffic_card(
     ui: &mut egui::Ui,
     p: &Palette,
     self_service: &SelfServiceState,
     local_traffic: &TrafficSummary,
     view_mode: &mut TrafficViewMode,
+    has_servers: bool,
     target_height: f32,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let mut refresh_clicked = false;
     let mut view_changed = false;
+    let mut switch_to_servers = false;
 
     card_padded(ui, p, 12, |ui| {
         let inner_h = (target_height - 24.0).max(112.0);
@@ -180,9 +215,18 @@ fn draw_account_traffic_card(
         ui.spacing_mut().item_spacing.y = 0.0;
 
         let card_w = ui.available_width();
-        let has_data = self_service.data.is_some();
+        let traffic_data = self_service
+            .data
+            .as_ref()
+            .filter(|d| d.has_traffic_summary());
+        let has_data = traffic_data.is_some();
+        let cache_now = Local::now().timestamp();
+        let cache_lbl = traffic_data.and_then(|d| d.cache_age_label(cache_now));
+        let cache_tip = traffic_data
+            .and_then(|d| d.cache_hint())
+            .unwrap_or_default();
 
-        // 1. 顶部标题行（26px）：标题 + 状态小徽章 + 「运营商 | 校园网」切换 + 刷新按钮
+        // 1. 顶部标题行（26px）：标题 + 状态小徽章 + 「运营商 | 校园网」切换 + 切换服务器 + 刷新按钮
         ui.allocate_ui_with_layout(
             Vec2::new(card_w, 26.0),
             egui::Layout::left_to_right(egui::Align::Center),
@@ -190,11 +234,9 @@ fn draw_account_traffic_card(
                 ui.spacing_mut().item_spacing.x = 6.0;
                 section_heading(ui, Icon::ArrowUpDown, p.accent, "账号流量", p.text, 26.0);
 
-                if card_w >= 318.0 {
-                    let campus_depleted = self_service
-                        .data
-                        .as_ref()
-                        .is_some_and(|d| d.traffic.campus_remaining_mb <= 0.1);
+                if card_w >= if has_servers { 346.0 } else { 318.0 } {
+                    let campus_depleted =
+                        traffic_data.is_some_and(|d| d.traffic.campus_remaining_mb <= 0.1);
                     let (lbl, fg, bg, bd, tip) = match (self_service.status, has_data) {
                         (SelfServiceStatus::Refreshing, _) => (
                             "同步中",
@@ -202,6 +244,13 @@ fn draw_account_traffic_card(
                             p.accent_soft,
                             p.accent_border,
                             "正在向校园网自助服务同步最新数据",
+                        ),
+                        (_, true) if cache_lbl.is_some() => (
+                            cache_lbl.as_deref().unwrap_or("缓存数据"),
+                            p.neutral,
+                            p.neutral_soft,
+                            p.neutral_border,
+                            cache_tip.as_str(),
                         ),
                         (_, true) if *view_mode == TrafficViewMode::Carrier => (
                             "不限流量",
@@ -284,6 +333,20 @@ fn draw_account_traffic_card(
                     {
                         refresh_clicked = true;
                     }
+                    if has_servers
+                        && icon_button(
+                            ui,
+                            p,
+                            Icon::Server,
+                            Vec2::splat(24.0),
+                            12.0,
+                            false,
+                            "切换左卡为「实验室服务器」快捷控制面板",
+                        )
+                        .clicked()
+                    {
+                        switch_to_servers = true;
+                    }
                     if has_data && card_w >= 265.0 {
                         let mut idx = view_mode.index();
                         if segmented_control(
@@ -315,7 +378,7 @@ fn draw_account_traffic_card(
             |ui| {
                 ui.spacing_mut().item_spacing.x = ring_gap;
 
-                if let Some(data) = &self_service.data {
+                if let Some(data) = traffic_data {
                     let t = &data.traffic;
                     match *view_mode {
                         TrafficViewMode::Carrier => {
@@ -372,20 +435,29 @@ fn draw_account_traffic_card(
                                 );
                             });
 
-                            let carrier_sub = match (
-                                !t.user_group_name.is_empty(),
-                                t.month_session_count,
-                            ) {
-                                (true, Some(n)) => {
-                                    format!("身份：{} · 本月认证 {n} 次", t.user_group_name)
+                            let carrier_sub = if let Some(lbl) = &cache_lbl {
+                                format!("{lbl} · 连入校园网后自动刷新")
+                            } else {
+                                match (!t.user_group_name.is_empty(), t.month_session_count) {
+                                    (true, Some(n)) => {
+                                        format!("身份：{} · 本月认证 {n} 次", t.user_group_name)
+                                    }
+                                    (true, None) => {
+                                        format!(
+                                            "身份：{} · 统计同一学号全部终端",
+                                            t.user_group_name
+                                        )
+                                    }
+                                    (false, Some(n)) => {
+                                        format!("本月认证 {n} 次 · 统计同一学号全部终端")
+                                    }
+                                    (false, None) => "统计同一学号全部终端的实际吞吐".to_string(),
                                 }
-                                (true, None) => {
-                                    format!("身份：{} · 统计同一学号全部终端", t.user_group_name)
-                                }
-                                (false, Some(n)) => {
-                                    format!("本月认证 {n} 次 · 统计同一学号全部终端")
-                                }
-                                (false, None) => "统计同一学号全部终端的实际吞吐".to_string(),
+                            };
+                            let carrier_tip = if cache_lbl.is_some() {
+                                cache_tip.as_str()
+                            } else {
+                                "数据源自校园网自助服务上网明细，汇总同一学号下全部终端与运营商出口的实际流量"
                             };
 
                             draw_traffic_info_column(
@@ -414,9 +486,7 @@ fn draw_account_traffic_card(
                                 ),
                                 "运营商出口不限流量 · 统计全账号实际吞吐",
                                 &carrier_sub,
-                                Some(
-                                    "数据源自校园网自助服务上网明细，汇总同一学号下全部终端与运营商出口的实际流量",
-                                ),
+                                Some(carrier_tip),
                             );
                         }
                         TrafficViewMode::Campus => {
@@ -489,7 +559,10 @@ fn draw_account_traffic_card(
                                 (false, true) => format!("校园网免费额度 · {}", t.plan_description),
                                 (false, false) => "校园网出口计费额度".to_string(),
                             };
-                            let billing_note = "仅校园网出口计费 · 剩余免费额度可结转";
+                            let billing_note = match &cache_lbl {
+                                Some(lbl) => format!("{lbl} · 连入校园网后自动刷新"),
+                                None => "仅校园网出口计费 · 剩余免费额度可结转".to_string(),
+                            };
                             let rem_str = if depleted {
                                 "已用尽".to_string()
                             } else {
@@ -516,10 +589,12 @@ fn draw_account_traffic_card(
                                     Some(format!("{used_pct:.1}%")),
                                 ),
                                 &identity_line,
-                                billing_note,
-                                Some(
-                                    "校园网出口独立计费；若同时办理电信/联通/移动宽带，该宽带流量不扣此额度",
-                                ),
+                                &billing_note,
+                                Some(if cache_lbl.is_some() {
+                                    cache_tip.as_str()
+                                } else {
+                                    "校园网出口独立计费；若同时办理电信/联通/移动宽带，该宽带流量不扣此额度"
+                                }),
                             );
                         }
                     }
@@ -564,7 +639,567 @@ fn draw_account_traffic_card(
         );
     });
 
-    (refresh_clicked, view_changed)
+    (refresh_clicked, view_changed, switch_to_servers)
+}
+
+/// 左卡（服务器模式）：直接在主页一键检测/登录/注销实验室服务器，并与右卡「在线设备」实时对照并发名额。
+fn draw_home_lab_servers_card(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    self_service: &SelfServiceState,
+    vps_ctx: &HomeVpsContext<'_>,
+    target_height: f32,
+    actions: &mut HomeVisualActions,
+) {
+    let servers = &vps_ctx.settings.lab_vps_list;
+    let online_cnt = servers
+        .iter()
+        .filter(|v| {
+            vps_ctx
+                .statuses
+                .get(&v.id)
+                .is_some_and(|s| s.state == crate::models::VpsNetState::Online)
+        })
+        .count();
+    let any_busy = servers.iter().any(|v| {
+        vps_ctx
+            .statuses
+            .get(&v.id)
+            .is_some_and(|s| s.state.is_busy())
+    });
+
+    card_padded(ui, p, 12, |ui| {
+        let inner_h = (target_height - 24.0).max(112.0);
+        ui.set_min_height(inner_h);
+        ui.set_max_height(inner_h);
+        ui.spacing_mut().item_spacing.y = 0.0;
+
+        let card_w = ui.available_width();
+
+        // 1. 顶部标题行（26px）：实验室服务器 + 在线徽章 + 切换流量 + 刷新检测
+        ui.allocate_ui_with_layout(
+            Vec2::new(card_w, 26.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                section_heading(ui, Icon::Server, p.accent, "实验室服务器", p.text, 26.0);
+                let (fg, bg, bd) = if online_cnt > 0 {
+                    (p.ok, p.ok_soft, p.ok_border)
+                } else {
+                    (p.neutral, p.neutral_soft, p.neutral_border)
+                };
+                let badge_txt = if card_w >= 292.0 {
+                    format!("{online_cnt} / {} 台在线", servers.len())
+                } else {
+                    format!("{online_cnt}/{}", servers.len())
+                };
+                badge(ui, fg, bg, bd, &badge_txt)
+                    .on_hover_text("已登记实验室服务器的当前校园网在线台数");
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if ui
+                        .add_enabled_ui(!any_busy, |ui| {
+                            icon_button(
+                                ui,
+                                p,
+                                Icon::Refresh,
+                                Vec2::splat(24.0),
+                                12.0,
+                                false,
+                                "一键通过 SSH 检测全部实验室服务器在网状态",
+                            )
+                            .clicked()
+                        })
+                        .inner
+                    {
+                        actions.probe_all_vps = true;
+                    }
+                    if icon_button(
+                        ui,
+                        p,
+                        Icon::ArrowUpDown,
+                        Vec2::splat(24.0),
+                        12.0,
+                        false,
+                        "切换左卡查看「账号流量」圆环",
+                    )
+                    .clicked()
+                    {
+                        actions.toggle_left_servers = true;
+                    }
+                });
+            },
+        );
+
+        ui.add_space(8.0);
+
+        // 2. 服务器快捷列表区（与右卡高度严格一致）
+        let body_h = (inner_h - 34.0).max(76.0);
+        let footer_total_h = 24.0_f32;
+        let dev_area_h = (body_h - footer_total_h).max(52.0);
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(card_w, dev_area_h),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                if servers.len() <= 2 && dev_area_h >= 56.0 {
+                    for vps in servers {
+                        draw_home_vps_row(ui, p, self_service, vps_ctx, vps, actions);
+                    }
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("home_vps_scroll")
+                        .min_scrolled_height(0.0)
+                        .max_height(dev_area_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(card_w);
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            for vps in servers {
+                                draw_home_vps_row(ui, p, self_service, vps_ctx, vps, actions);
+                            }
+                        });
+                }
+            },
+        );
+
+        // 3. 底部 22px 统计页脚 + 「完整管理 →」入口（与右卡底边 0.0px 齐平）
+        ui.add_space(4.0);
+        let sep = ui.allocate_space(Vec2::new(card_w, 1.0)).1;
+        ui.painter().line_segment(
+            [sep.left_center(), sep.right_center()],
+            Stroke::new(1.0_f32, p.divider),
+        );
+        ui.add_space(3.0);
+
+        let usage_ready = self_service.data.as_ref().is_some_and(|d| d.ip_usage_ready);
+        let total_srv_mb: f64 = self_service
+            .data
+            .as_ref()
+            .filter(|d| d.ip_usage_ready)
+            .map(|data| {
+                servers
+                    .iter()
+                    .filter_map(|v| {
+                        let pip = vps_ctx
+                            .statuses
+                            .get(&v.id)
+                            .map(|s| s.portal_ip.trim())
+                            .unwrap_or("");
+                        (!pip.is_empty())
+                            .then(|| data.usage_for_ip(pip))
+                            .flatten()
+                            .or_else(|| data.usage_for_ip(v.host.trim()))
+                            .map(|u| u.total_mb())
+                    })
+                    .sum()
+            })
+            .unwrap_or(0.0);
+
+        let srv_cache_lbl = self_service
+            .data
+            .as_ref()
+            .filter(|d| d.ip_usage_ready)
+            .and_then(|d| d.cache_age_label(Local::now().timestamp()));
+        let summary_text = match (usage_ready, &srv_cache_lbl) {
+            (true, Some(lbl)) => format!(
+                "服务器本月累计消耗 {}（{lbl}）",
+                format_mb_compact(total_srv_mb)
+            ),
+            (true, None) => format!("服务器本月累计消耗 {}", format_mb_compact(total_srv_mb)),
+            (false, _) => "先测在网防重登 · 注销前自动防误踢".to_string(),
+        };
+
+        let (foot_rect, foot_resp) =
+            ui.allocate_exact_size(Vec2::new(card_w, 16.0), Sense::hover());
+        let foot_cy = foot_rect.center().y;
+        let link_probe = ui.painter().layout_no_wrap(
+            "完整管理".to_string(),
+            egui::FontId::proportional(10.0),
+            p.accent,
+        );
+        let link_rect = Rect::from_min_max(
+            Pos2::new(
+                foot_rect.right() - link_probe.size().x - 6.0,
+                foot_rect.top() - 2.0,
+            ),
+            Pos2::new(foot_rect.right() + 2.0, foot_rect.bottom() + 2.0),
+        );
+        let link_resp = ui
+            .interact(link_rect, ui.id().with("open_vps_page_btn"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("进入实验室服务器完整面板（编辑配置、绑定账号、复制 SSH 命令）");
+        let link_fg = if link_resp.hovered() {
+            p.accent
+        } else {
+            lerp_color(p.text_secondary, p.accent, 0.78)
+        };
+        if link_resp.hovered() {
+            ui.painter()
+                .rect_filled(link_rect, CornerRadius::same(4), with_alpha(p.accent, 22));
+        }
+        let link_g = ui.painter().layout_no_wrap(
+            "完整管理".to_string(),
+            egui::FontId::proportional(10.0),
+            link_fg,
+        );
+        ui.painter().galley(
+            Pos2::new(
+                foot_rect.right() - link_g.size().x,
+                foot_cy - link_g.size().y * 0.5,
+            ),
+            link_g,
+            link_fg,
+        );
+        if link_resp.clicked() {
+            actions.open_vps_page = true;
+        }
+
+        let right_limit = link_rect.left() - 8.0;
+        let sum_clip = Rect::from_min_max(
+            foot_rect.min,
+            Pos2::new(right_limit.max(foot_rect.left()), foot_rect.bottom()),
+        );
+        let sum_g = ui.painter().layout_no_wrap(
+            summary_text.clone(),
+            egui::FontId::proportional(10.0),
+            p.text_muted,
+        );
+        ui.painter().with_clip_rect(sum_clip).galley(
+            Pos2::new(foot_rect.left(), foot_cy - sum_g.size().y * 0.5),
+            sum_g,
+            p.text_muted,
+        );
+        if foot_resp.hovered() && !ui.rect_contains_pointer(link_rect) {
+            foot_resp.on_hover_text(&summary_text);
+        }
+    });
+}
+
+fn draw_home_vps_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    self_service: &SelfServiceState,
+    vps_ctx: &HomeVpsContext<'_>,
+    vps: &crate::models::LabVpsProfile,
+    actions: &mut HomeVisualActions,
+) {
+    use crate::models::{VpsNetState, VpsSessionOwner};
+
+    let st = vps_ctx.statuses.get(&vps.id);
+    let state = st.map(|s| s.state).unwrap_or(VpsNetState::Unknown);
+    let owner = st.map(|s| s.owner).unwrap_or_default();
+    let busy = state.is_busy();
+
+    let row_w = ui.available_width();
+    let row_h = 27.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+    let cy = rect.center().y;
+
+    let menu_open = vps_ctx.login_menu_vps_id == Some(vps.id.as_str());
+    let is_login_dropdown = !busy && state != VpsNetState::Online;
+    let btn_w = if busy {
+        46.0_f32
+    } else if state == VpsNetState::Online && owner == VpsSessionOwner::OtherUser {
+        48.0_f32
+    } else if state == VpsNetState::Online {
+        42.0_f32
+    } else {
+        50.0_f32
+    };
+    let btn_h = 18.5_f32;
+    let btn_rect = Rect::from_min_size(
+        Pos2::new(rect.right() - 8.0 - btn_w, cy - btn_h * 0.5),
+        Vec2::new(btn_w, btn_h),
+    );
+    if menu_open {
+        actions.active_vps_login_anchor = Some(btn_rect);
+    }
+    let over_btn = ui.rect_contains_pointer(btn_rect);
+
+    let (fill, stroke) = if menu_open {
+        (p.card_hover, Stroke::new(1.0_f32, p.accent_border))
+    } else if resp.hovered() && !over_btn {
+        (p.card_hover, Stroke::new(1.0_f32, p.border_strong))
+    } else {
+        (p.subtle, Stroke::new(1.0_f32, p.divider))
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(6),
+        fill,
+        stroke,
+        StrokeKind::Inside,
+    );
+
+    // 右侧快捷动作按钮（离线态点击「登录 ▾」展开每台服务器独立的账号选择下拉框）
+    let btn_sense = if busy { Sense::hover() } else { Sense::click() };
+    let btn_resp = ui.interact(btn_rect, ui.id().with(("home_vps_btn", &vps.id)), btn_sense);
+    if !busy && btn_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let login_tip = if vps_ctx.settings.accounts.is_empty() {
+        "点击先添加校园网账号".to_string()
+    } else {
+        format!(
+            "点击选择校园网账号登录 {}（不同服务器可分别选用不同账号）",
+            vps.display_name()
+        )
+    };
+    let (btn_lbl, btn_fg, btn_bg, btn_bd, btn_tip) = if busy {
+        (
+            "处理中",
+            p.text_muted,
+            p.card,
+            p.divider,
+            "正在通过 SSH 执行操作…".to_string(),
+        )
+    } else if state == VpsNetState::Online && owner == VpsSessionOwner::OtherUser {
+        (
+            "同学登",
+            p.accent,
+            p.accent_soft,
+            p.accent_border,
+            "当前正由实验室其他同学登录，无需占用你的名额（点击进入管理页）".to_string(),
+        )
+    } else if state == VpsNetState::Online {
+        if btn_resp.hovered() {
+            (
+                "注销",
+                p.danger,
+                p.danger_soft,
+                p.danger_border,
+                "安全注销该服务器的校园网连接".to_string(),
+            )
+        } else {
+            (
+                "注销",
+                p.text_secondary,
+                p.card,
+                p.border,
+                "安全注销该服务器的校园网连接".to_string(),
+            )
+        }
+    } else {
+        let bg = if menu_open || btn_resp.hovered() {
+            lerp_color(p.accent, Color32::WHITE, 0.12)
+        } else {
+            p.accent
+        };
+        ("登录", p.on_accent, bg, bg, login_tip)
+    };
+    ui.painter().rect(
+        btn_rect,
+        CornerRadius::same(4),
+        btn_bg,
+        Stroke::new(1.0_f32, btn_bd),
+        StrokeKind::Inside,
+    );
+    let bg_galley = ui.painter().layout_no_wrap(
+        btn_lbl.to_string(),
+        egui::FontId::new(9.8, crate::ui::theme::bold_family()),
+        btn_fg,
+    );
+    if is_login_dropdown {
+        let total_content_w = bg_galley.size().x + 3.0 + 8.0;
+        let text_x = btn_rect.center().x - total_content_w * 0.5;
+        ui.painter().galley(
+            Pos2::new(text_x, btn_rect.center().y - bg_galley.size().y * 0.5),
+            bg_galley.clone(),
+            btn_fg,
+        );
+        let chev_r = Rect::from_center_size(
+            Pos2::new(
+                text_x + bg_galley.size().x + 3.0 + 4.0,
+                btn_rect.center().y + 0.5,
+            ),
+            Vec2::splat(8.2),
+        );
+        crate::ui::icons::paint(ui.painter(), chev_r, Icon::ChevronDown, btn_fg);
+    } else {
+        ui.painter().galley(
+            Pos2::new(
+                btn_rect.center().x - bg_galley.size().x * 0.5,
+                btn_rect.center().y - bg_galley.size().y * 0.5,
+            ),
+            bg_galley,
+            btn_fg,
+        );
+    }
+    if !menu_open {
+        btn_resp.clone().on_hover_text(btn_tip);
+    }
+
+    if !busy && btn_resp.clicked() {
+        if state == VpsNetState::Online && owner == VpsSessionOwner::OtherUser {
+            actions.open_vps_page = true;
+        } else if state == VpsNetState::Online {
+            actions.logout_vps = Some(vps.id.clone());
+        } else if vps_ctx.settings.accounts.is_empty() {
+            actions.open_account_settings = true;
+        } else {
+            actions.open_vps_login_menu = Some((vps.id.clone(), btn_rect));
+        }
+    }
+
+    // 左侧：状态圆点 + 22px 服务器矢量图标 + 名称 +（在线时）当前登录账号/运营商胶囊 + 右侧历史流量
+    let painter = ui.painter();
+    let dot_c = match state {
+        VpsNetState::Online if owner == VpsSessionOwner::OtherUser => p.accent,
+        VpsNetState::Online => p.ok,
+        VpsNetState::Offline => p.warn,
+        VpsNetState::SshError => p.danger,
+        VpsNetState::Checking | VpsNetState::Authenticating | VpsNetState::LoggingOut => p.accent,
+        VpsNetState::Unknown => p.neutral,
+    };
+    painter.circle_filled(Pos2::new(rect.left() + 11.0, cy), 3.0, dot_c);
+
+    let icon_right = paint_device_icon_badge(
+        painter,
+        rect.left() + 20.0,
+        cy,
+        Icon::Server,
+        p.text_secondary,
+        p.card,
+        p.border,
+    );
+    let name_x = icon_right + 7.0;
+    let name_str = truncate_pill_label(&vps.display_name(), 12);
+    let name_g = painter.layout_no_wrap(
+        name_str,
+        egui::FontId::new(11.3, crate::ui::theme::bold_family()),
+        p.text,
+    );
+    painter.galley(
+        Pos2::new(name_x, cy - name_g.size().y * 0.5),
+        name_g.clone(),
+        p.text,
+    );
+    let mut left_end_x = name_x + name_g.size().x;
+    let right_meta_edge = btn_rect.left() - 8.0;
+
+    let online_acct_tag = (state == VpsNetState::Online)
+        .then(|| st.map(|s| s.online_account_carrier_tag()))
+        .flatten();
+    if let Some(tag) = &online_acct_tag {
+        let avail_for_pill = right_meta_edge - (left_end_x + 6.0);
+        if avail_for_pill >= 38.0 {
+            let max_chars = ((avail_for_pill - 10.0) / 9.5).floor().max(4.0) as usize;
+            let pill_txt = truncate_pill_label(tag, max_chars.min(14));
+            let (p_fg, p_bg, p_bd) = if owner == VpsSessionOwner::OtherUser {
+                (p.accent, p.accent_soft, p.accent_border)
+            } else {
+                (p.ok, p.ok_soft, p.ok_border)
+            };
+            left_end_x = paint_mini_pill(
+                painter,
+                left_end_x + 6.0,
+                cy,
+                32.0,
+                &pill_txt,
+                p_fg,
+                p_bg,
+                p_bd,
+            );
+        }
+    }
+
+    let usage_ready = self_service.data.as_ref().is_some_and(|d| d.ip_usage_ready);
+    let usage = self_service
+        .data
+        .as_ref()
+        .filter(|d| d.ip_usage_ready)
+        .and_then(|d| {
+            let pip = st.map(|s| s.portal_ip.trim()).unwrap_or("");
+            (!pip.is_empty())
+                .then(|| d.usage_for_ip(pip))
+                .flatten()
+                .or_else(|| d.usage_for_ip(vps.host.trim()))
+        });
+
+    let avail_meta_w = right_meta_edge - left_end_x - 8.0;
+    if avail_meta_w > 28.0 {
+        let meta_font = egui::FontId::proportional(10.0);
+        // 统一列语义：已同步月度明细时全部行统一展示「本月历史流量」（含 0 MB），未同步前全部行统一展示 IP
+        let meta_txt = if usage_ready {
+            let mb = usage.map(|u| u.total_mb()).unwrap_or(0.0);
+            let compact = format_mb_compact(mb);
+            let full = format!("本月 {compact}");
+            let probe = painter.layout_no_wrap(full.clone(), meta_font.clone(), p.text_muted);
+            if probe.size().x <= avail_meta_w {
+                full
+            } else {
+                compact
+            }
+        } else if state == VpsNetState::Online {
+            st.and_then(|s| {
+                (!s.public_ip.trim().is_empty())
+                    .then(|| s.public_ip.trim().to_string())
+                    .or_else(|| {
+                        (!s.portal_ip.trim().is_empty()).then(|| s.portal_ip.trim().to_string())
+                    })
+            })
+            .unwrap_or_else(|| vps.host.clone())
+        } else {
+            vps.host.clone()
+        };
+        let meta_g = painter.layout_no_wrap(meta_txt, meta_font, p.text_muted);
+        if meta_g.size().x <= avail_meta_w + 4.0 {
+            painter.galley(
+                Pos2::new(
+                    right_meta_edge - meta_g.size().x,
+                    cy - meta_g.size().y * 0.5,
+                ),
+                meta_g,
+                p.text_muted,
+            );
+        }
+    }
+
+    if resp.hovered() && !over_btn && !menu_open {
+        resp.on_hover_ui(|ui| {
+            ui.set_min_width(218.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(bold_text(vps.display_name(), 11.5, p.text));
+            detail_kv_row(ui, p, "SSH 地址", &vps.ssh_endpoint_label());
+            if let Some(tag) = &online_acct_tag {
+                detail_kv_row(ui, p, "在线账号 / 运营商", tag);
+            }
+            if let Some(pub_ip) = st
+                .map(|s| s.public_ip.trim())
+                .filter(|ip| state == VpsNetState::Online && !ip.is_empty())
+            {
+                detail_kv_row(ui, p, "出口公网 IP", pub_ip);
+            }
+            if let Some(u) = usage {
+                detail_kv_row(ui, p, "本月历史流量", &format_mb_compact(u.total_mb()));
+                if let Some(lbl) = self_service
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.cache_age_label(Local::now().timestamp()))
+                {
+                    detail_kv_row(ui, p, "数据时间", &lbl);
+                }
+                if u.session_count > 0 {
+                    detail_kv_row(
+                        ui,
+                        p,
+                        "本月使用统计",
+                        &format!(
+                            "{} 次 · {}",
+                            u.session_count,
+                            format_duration_short(u.total_duration_secs)
+                        ),
+                    );
+                }
+            }
+            if let Some(s) = st.filter(|s| !s.message.is_empty()) {
+                detail_kv_row(ui, p, "当前状态", &s.message);
+            }
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -854,6 +1489,7 @@ fn draw_online_devices_card(
     is_monitor_online: bool,
     login_rejected: bool,
     kicking_ips: &std::collections::HashSet<String>,
+    vps_remarks: &std::collections::HashMap<String, String>,
     recent_sessions_open: bool,
     target_height: f32,
 ) -> (bool, Option<(String, bool)>, bool, Option<Rect>) {
@@ -870,6 +1506,7 @@ fn draw_online_devices_card(
         ui.spacing_mut().item_spacing.y = 0.0;
 
         let card_w = ui.available_width();
+        let live_data = self_service.data.as_ref().filter(|d| d.has_live_snapshot());
 
         // 1. 顶部标题行（26px）：在线设备 + 并发配额徽章 + 同步时间 + 刷新按钮
         ui.allocate_ui_with_layout(
@@ -879,7 +1516,7 @@ fn draw_online_devices_card(
                 ui.spacing_mut().item_spacing.x = 6.0;
                 section_heading(ui, Icon::Monitor, p.ok, "在线设备", p.text, 26.0);
 
-                if let Some(data) = &self_service.data {
+                if let Some(data) = live_data {
                     let count = data.online_devices.len();
                     let at_limit = data.max_online_devices.is_some_and(|m| count >= m as usize);
                     let pill_txt = match data.max_online_devices {
@@ -922,14 +1559,14 @@ fn draw_online_devices_card(
                     }
                     let sync_text = match self_service.status {
                         SelfServiceStatus::Refreshing => "同步中".to_string(),
-                        _ => match &self_service.data {
+                        _ => match live_data {
                             Some(d) => format_sync_age(now_unix - d.fetched_at_unix),
                             None => String::new(),
                         },
                     };
                     if !sync_text.is_empty() {
                         let lbl = ui.label(body_text(&sync_text, 10.2, p.text_muted));
-                        if let Some(d) = &self_service.data {
+                        if let Some(d) = live_data {
                             let mut tip = format!("上次同步：{}", format_md_hms(d.fetched_at_unix));
                             if !self_service.message.is_empty() {
                                 tip.push_str(&format!("\n状态：{}", self_service.message));
@@ -945,7 +1582,7 @@ fn draw_online_devices_card(
 
         let body_h = (inner_h - 34.0).max(76.0);
 
-        let Some(data) = &self_service.data else {
+        let Some(data) = live_data else {
             draw_devices_placeholder(ui, p, self_service, local_campus_ip, card_w, body_h);
             return;
         };
@@ -989,6 +1626,7 @@ fn draw_online_devices_card(
                         is_local,
                         warn_dot,
                         kicking_ips.contains(&dev.ip),
+                        vps_remarks,
                         data.fetched_at_unix,
                         now_unix,
                         card_w,
@@ -1005,6 +1643,7 @@ fn draw_online_devices_card(
                             *is_local,
                             warn_dot,
                             kicking_ips.contains(&dev.ip),
+                            vps_remarks,
                             data.fetched_at_unix,
                             now_unix,
                         ) {
@@ -1028,6 +1667,7 @@ fn draw_online_devices_card(
                                     *is_local,
                                     warn_dot,
                                     kicking_ips.contains(&dev.ip),
+                                    vps_remarks,
                                     data.fetched_at_unix,
                                     now_unix,
                                 ) {
@@ -1152,7 +1792,7 @@ fn draw_online_devices_card(
                 toggle_recent = true;
             } else if !recent_sessions_open {
                 link_resp.on_hover_ui(|ui| {
-                    draw_recent_sessions_full_tooltip(ui, p, data);
+                    draw_recent_sessions_full_tooltip(ui, p, data, vps_remarks);
                 });
             }
             recent_anchor = Some(link_rect);
@@ -1222,11 +1862,19 @@ fn draw_featured_device_card(
     is_local: bool,
     login_rejected: bool,
     kicking: bool,
+    vps_remarks: &std::collections::HashMap<String, String>,
     fetched_at_unix: i64,
     now_unix: i64,
     width: f32,
     height: f32,
 ) -> bool {
+    let server_entry = if is_local {
+        None
+    } else {
+        vps_remarks.get(&dev.ip)
+    };
+    let is_server = server_entry.is_some();
+    let vps_remark = server_entry.map(String::as_str).filter(|s| !s.is_empty());
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let (fill, stroke) = if resp.hovered() {
         (p.card_hover, Stroke::new(1.0_f32, p.border_strong))
@@ -1271,17 +1919,12 @@ fn draw_featured_device_card(
     painter.circle_filled(Pos2::new(x + 3.0, top_y), 3.3, dot_c);
     x += 12.0;
 
-    let term_label = if dev.terminal_type.is_empty() {
-        "终端"
-    } else {
-        dev.terminal_type.as_str()
-    };
-    x = paint_mini_pill(
+    let dev_icon = device_terminal_icon(&dev.terminal_type, is_server);
+    x = paint_device_icon_badge(
         painter,
         x,
         top_y,
-        34.0,
-        term_label,
+        dev_icon,
         p.text_secondary,
         p.card,
         p.border,
@@ -1310,6 +1953,18 @@ fn draw_featured_device_card(
             p.ok_soft,
             p.ok_border,
         );
+    } else if let Some(vps_name) = vps_remark {
+        let short_lbl = truncate_pill_label(vps_name, 12);
+        let _ = paint_mini_pill(
+            painter,
+            x,
+            top_y,
+            32.0,
+            &short_lbl,
+            p.accent,
+            p.accent_soft,
+            p.accent_border,
+        );
     }
 
     let elapsed_secs = device_elapsed_secs(dev, fetched_at_unix, now_unix);
@@ -1332,6 +1987,10 @@ fn draw_featured_device_card(
     let start_hm = device_start_hm(dev);
     let sub_text = if is_local {
         format!("{start_hm} 上线 · 自助服务已核验本机活跃会话")
+    } else if let Some(vps_name) = vps_remark {
+        format!("{start_hm} 上线 · 实验室服务器「{vps_name}」")
+    } else if is_server {
+        format!("{start_hm} 上线 · 已登记实验室服务器")
     } else {
         format!("{start_hm} 上线 · 同账号其他在线终端")
     };
@@ -1344,7 +2003,7 @@ fn draw_featured_device_card(
 
     if resp.hovered() && !ui.rect_contains_pointer(kick_rect) {
         resp.on_hover_ui(|ui| {
-            draw_device_detail_tooltip(ui, p, dev, is_local, elapsed_secs);
+            draw_device_detail_tooltip(ui, p, dev, is_local, is_server, vps_remark, elapsed_secs);
         });
     }
     kick_clicked
@@ -1399,9 +2058,17 @@ fn draw_online_device_row(
     is_local: bool,
     login_rejected: bool,
     kicking: bool,
+    vps_remarks: &std::collections::HashMap<String, String>,
     fetched_at_unix: i64,
     now_unix: i64,
 ) -> bool {
+    let server_entry = if is_local {
+        None
+    } else {
+        vps_remarks.get(&dev.ip)
+    };
+    let is_server = server_entry.is_some();
+    let vps_remark = server_entry.map(String::as_str).filter(|s| !s.is_empty());
     let row_w = ui.available_width();
     let row_h = 27.0_f32;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
@@ -1439,7 +2106,7 @@ fn draw_online_device_row(
 
     let painter = ui.painter();
 
-    // 左侧固定栅格：状态圆点 + 34px 两字终端胶囊 + IP + 紧贴 IP 右侧的「本机」绿标
+    // 左侧固定 22px 图标栅格：状态圆点 + 终端矢量图标（PC / 手机 / 平板 / 路由 / 服务器） + 对齐 IP + 身份标签
     let dot_c = if is_local {
         p.ok
     } else if login_rejected {
@@ -1450,24 +2117,18 @@ fn draw_online_device_row(
     painter.circle_filled(Pos2::new(rect.left() + 11.0, cy), 3.0, dot_c);
 
     let term_x = rect.left() + 20.0;
-    let term_col_w = 34.0_f32;
-    let term_label = if dev.terminal_type.is_empty() {
-        "终端"
-    } else {
-        dev.terminal_type.as_str()
-    };
-    let _ = paint_mini_pill(
+    let dev_icon = device_terminal_icon(&dev.terminal_type, is_server);
+    let pill_right = paint_device_icon_badge(
         painter,
         term_x,
         cy,
-        term_col_w,
-        term_label,
+        dev_icon,
         p.text_secondary,
         p.card,
         p.border,
     );
 
-    let ip_x = term_x + term_col_w + 7.0;
+    let ip_x = pill_right + 7.0;
     let ip_galley = painter.layout_no_wrap(
         dev.ip.clone(),
         egui::FontId::new(11.2, crate::ui::theme::bold_family()),
@@ -1491,6 +2152,20 @@ fn draw_online_device_row(
             p.ok_soft,
             p.ok_border,
         );
+    } else if let Some(vps_name) = vps_remark {
+        let short_lbl = truncate_pill_label(vps_name, 10);
+        if left_end_x + 38.0 <= kick_rect.left() - 10.0 {
+            left_end_x = paint_mini_pill(
+                painter,
+                left_end_x + 6.0,
+                cy,
+                30.0,
+                &short_lbl,
+                p.accent,
+                p.accent_soft,
+                p.accent_border,
+            );
+        }
     }
 
     // 右侧紧靠「注销」按钮左缘对齐上线时刻与在线时长
@@ -1535,7 +2210,7 @@ fn draw_online_device_row(
 
     if resp.hovered() && !over_kick {
         resp.on_hover_ui(|ui| {
-            draw_device_detail_tooltip(ui, p, dev, is_local, elapsed_secs);
+            draw_device_detail_tooltip(ui, p, dev, is_local, is_server, vps_remark, elapsed_secs);
         });
     }
     kick_clicked
@@ -1614,11 +2289,58 @@ fn device_elapsed_secs(dev: &OnlineDevice, fetched_at_unix: i64, now_unix: i64) 
     }
 }
 
+fn device_terminal_icon(terminal_type: &str, is_server: bool) -> Icon {
+    if is_server {
+        return Icon::Server;
+    }
+    match terminal_type.trim() {
+        "手机" => Icon::Smartphone,
+        "平板" => Icon::Tablet,
+        "路由" => Icon::Router,
+        _ => Icon::Monitor,
+    }
+}
+
+fn paint_device_icon_badge(
+    painter: &egui::Painter,
+    left: f32,
+    cy: f32,
+    icon: Icon,
+    fg: Color32,
+    bg: Color32,
+    border: Color32,
+) -> f32 {
+    let rect = Rect::from_min_size(Pos2::new(left, cy - 8.5), Vec2::new(22.0, 17.0));
+    painter.rect(
+        rect,
+        CornerRadius::same(4),
+        bg,
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    let ic_rect = Rect::from_center_size(rect.center(), Vec2::splat(12.2));
+    crate::ui::icons::paint(painter, ic_rect, icon, fg);
+    rect.right()
+}
+
+fn truncate_pill_label(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
 fn draw_device_detail_tooltip(
     ui: &mut egui::Ui,
     p: &Palette,
     dev: &OnlineDevice,
     is_local: bool,
+    is_server: bool,
+    vps_remark: Option<&str>,
     elapsed_secs: u64,
 ) {
     ui.set_min_width(214.0);
@@ -1626,14 +2348,21 @@ fn draw_device_detail_tooltip(
     ui.label(bold_text(
         if is_local {
             "当前本机在线会话"
+        } else if is_server {
+            "实验室服务器在线会话"
         } else {
             "同账号其他在线终端"
         },
         11.5,
         p.text,
     ));
+    if let Some(name) = vps_remark {
+        detail_kv_row(ui, p, "服务器备注", name);
+    }
     detail_kv_row(ui, p, "校园网 IP", &dev.ip);
-    if !dev.terminal_type.is_empty() {
+    if is_server {
+        detail_kv_row(ui, p, "终端类型", "服务器");
+    } else if !dev.terminal_type.is_empty() {
         detail_kv_row(ui, p, "终端类型", &dev.terminal_type);
     }
     detail_kv_row(ui, p, "上线时间", &dev.login_time);
@@ -1650,7 +2379,12 @@ fn draw_device_detail_tooltip(
     }
 }
 
-fn draw_recent_sessions_full_tooltip(ui: &mut egui::Ui, p: &Palette, data: &SelfServiceData) {
+fn draw_recent_sessions_full_tooltip(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    data: &SelfServiceData,
+    vps_remarks: &std::collections::HashMap<String, String>,
+) {
     ui.set_min_width(276.0);
     ui.spacing_mut().item_spacing.y = 4.0;
     ui.label(bold_text(
@@ -1664,10 +2398,15 @@ fn draw_recent_sessions_full_tooltip(ui: &mut egui::Ui, p: &Palette, data: &Self
             .logout_unix_ms
             .map(|ms| format_hm(ms / 1000))
             .unwrap_or_else(|| "在线".into());
+        let ip_desc = match vps_remarks.get(&rec.ip) {
+            Some(name) if !name.is_empty() => format!("{} ({name})", rec.ip),
+            Some(_) => format!("{} (服务器)", rec.ip),
+            None => rec.ip.clone(),
+        };
         detail_kv_row(
             ui,
             p,
-            &format!("{start}–{end} · {}", rec.ip),
+            &format!("{start}–{end} · {ip_desc}"),
             &format!(
                 "{} · {}",
                 format_duration_short(rec.duration_secs),
@@ -1806,8 +2545,7 @@ pub fn draw_stability_strip(
                             ui.add(
                                 egui::Label::new(body_text(&summary, 10.3, p.text_muted))
                                     .truncate(),
-                            )
-                            .on_hover_text(&summary);
+                            );
                         });
                     });
                 },

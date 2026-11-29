@@ -734,8 +734,7 @@ mod tests {
                 1,
                 CampusStatusInfo {
                     online,
-                    portal_ip: None,
-                    gateway_label: None,
+                    ..Default::default()
                 },
             )
         };

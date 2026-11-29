@@ -315,6 +315,7 @@ impl NetworkDiagnostics {
                 online: false,
                 portal_ip,
                 gateway_label,
+                ..
             }) => DiagnosticResult::new(
                 false,
                 DisconnectReason::AuthExpired,

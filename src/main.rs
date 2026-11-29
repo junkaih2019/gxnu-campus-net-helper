@@ -17,6 +17,7 @@ mod credentials;
 mod diagnostics;
 mod http;
 mod ipc;
+mod lab_vps;
 mod logging;
 mod metrics_store;
 mod models;
@@ -26,6 +27,7 @@ mod notify;
 mod portal_gateway;
 mod self_service;
 mod single_instance;
+mod ssh_config;
 mod startup;
 mod traffic;
 mod tray;
@@ -59,6 +61,11 @@ const WM_TRAY_SHOW_MENU: u32 = 0x8000 + 3;
 const WM_TRAY_TOGGLE_FLYOUT: u32 = 0x8000 + 5;
 
 fn main() -> ExitCode {
+    // ── 模式 -1：SSH_ASKPASS 本地一次性密码中继模式（无窗口、零磁盘落盘）──
+    if std::env::var_os(lab_vps::ASKPASS_MODE_ENV).is_some() {
+        return lab_vps::run_ssh_askpass_helper();
+    }
+
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     // ── 模式 0：受保护目录 UAC 提权覆盖辅助模式（`--apply-update <target_exe> <old_pid>`）──
@@ -353,51 +360,90 @@ fn run_daemon(
         }
     };
 
+    let latest_lab_vps: Arc<Mutex<Vec<models::LabVpsStatus>>> = Arc::new(Mutex::new(Vec::new()));
+
     // 自助服务低频按需同步管理器（按学号共享 5 分钟缓存，绝不跟随 10s 巡检轮询）
     let initial_acct_id = settings
         .active_account()
         .map(|a| a.id.clone())
         .unwrap_or_else(|| settings.active_account_id.clone());
-    let self_service_mgr = Arc::new(self_service::SelfServiceManager::new(
-        initial_acct_id,
-        settings.student_id.clone(),
-        settings.carrier.clone(),
-        Arc::new(|acct_id, student_id| {
-            credentials::load_for_account(acct_id, student_id)
-                .ok()
-                .flatten()
-        }),
-        {
-            let shared_ss = Arc::clone(&latest_self_service);
-            let latest_snap = Arc::clone(&latest_snapshot);
-            let online_since = Arc::clone(&online_since_unix);
-            let last_check = Arc::clone(&last_check_unix);
-            let shared_traffic = Arc::clone(&latest_traffic);
-            let acct_id_ref = Arc::clone(&active_account_id);
-            let shared_upd = Arc::clone(&latest_update);
+    let self_service_mgr = Arc::new(
+        self_service::SelfServiceManager::new(
+            initial_acct_id,
+            settings.student_id.clone(),
+            settings.carrier.clone(),
+            Arc::new(|acct_id, student_id| {
+                credentials::load_for_account(acct_id, student_id)
+                    .ok()
+                    .flatten()
+            }),
+            {
+                let shared_ss = Arc::clone(&latest_self_service);
+                let latest_snap = Arc::clone(&latest_snapshot);
+                let online_since = Arc::clone(&online_since_unix);
+                let last_check = Arc::clone(&last_check_unix);
+                let shared_traffic = Arc::clone(&latest_traffic);
+                let acct_id_ref = Arc::clone(&active_account_id);
+                let shared_upd = Arc::clone(&latest_update);
+                let shared_vps = Arc::clone(&latest_lab_vps);
+                let ipc = Arc::clone(&ipc_server);
+                Arc::new(move |state| {
+                    if let Ok(mut g) = shared_ss.lock() {
+                        *g = state.clone();
+                    }
+                    post_thread_msg(main_tid, WM_TRAY_REFRESH);
+                    if let Some(snap) = latest_snap.lock().ok().and_then(|g| g.clone()) {
+                        ipc.broadcast_snapshot(ipc::SnapshotEnvelope {
+                            snapshot: snap,
+                            online_since_unix: online_since.lock().ok().and_then(|g| *g),
+                            last_check_unix: last_check.lock().ok().and_then(|g| *g),
+                            traffic: shared_traffic.lock().map(|g| g.clone()).unwrap_or_default(),
+                            active_account_id: acct_id_ref
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_default(),
+                            self_service: state,
+                            update: shared_upd.lock().map(|g| g.clone()).unwrap_or_default(),
+                            lab_vps: shared_vps.lock().map(|g| g.clone()).unwrap_or_default(),
+                        });
+                    }
+                })
+            },
+        )
+        .with_cache_dir(store.app_dir.clone()),
+    );
+    if let Ok(mut g) = latest_self_service.lock() {
+        *g = self_service_mgr.current_state();
+    }
+
+    let lab_vps_mgr = Arc::new(
+        lab_vps::LabVpsManager::new({
+            let shared_vps = Arc::clone(&latest_lab_vps);
             let ipc = Arc::clone(&ipc_server);
-            Arc::new(move |state| {
-                if let Ok(mut g) = shared_ss.lock() {
-                    *g = state.clone();
+            Arc::new(move |statuses, feedback| {
+                if let Ok(mut g) = shared_vps.lock() {
+                    *g = statuses.clone();
                 }
-                post_thread_msg(main_tid, WM_TRAY_REFRESH);
-                if let Some(snap) = latest_snap.lock().ok().and_then(|g| g.clone()) {
-                    ipc.broadcast_snapshot(ipc::SnapshotEnvelope {
-                        snapshot: snap,
-                        online_since_unix: online_since.lock().ok().and_then(|g| *g),
-                        last_check_unix: last_check.lock().ok().and_then(|g| *g),
-                        traffic: shared_traffic.lock().map(|g| g.clone()).unwrap_or_default(),
-                        active_account_id: acct_id_ref
-                            .lock()
-                            .map(|g| g.clone())
-                            .unwrap_or_default(),
-                        self_service: state,
-                        update: shared_upd.lock().map(|g| g.clone()).unwrap_or_default(),
-                    });
+                ipc.broadcast_lab_vps(statuses, feedback);
+            })
+        })
+        .with_auth_event_hook({
+            let ss = Arc::clone(&self_service_mgr);
+            Arc::new(move |ev| match ev {
+                lab_vps::VpsAuthEvent::LoggedIn | lab_vps::VpsAuthEvent::RefreshSelfService => {
+                    ss.sync_after_auth_change(None);
+                }
+                lab_vps::VpsAuthEvent::LoggedOutOptimistic { ip } => {
+                    ss.optimistic_remove_online_ip(&ip);
                 }
             })
-        },
-    ));
+        }),
+    );
+    // 先在管理器锁外取快照再写共享状态：保持「管理器锁 → latest_lab_vps 锁」单一加锁顺序（广播回调在管理器锁内写共享状态）
+    let initial_vps_statuses = lab_vps_mgr.snapshot(&settings.lab_vps_list);
+    if let Ok(mut g) = latest_lab_vps.lock() {
+        *g = initial_vps_statuses;
+    }
 
     // 实时日志转发到已连接的 --ui 进程
     let log_rx = logging::subscribe();
@@ -431,6 +477,7 @@ fn run_daemon(
     #[derive(Default)]
     struct SelfServiceHookState {
         last_state: Option<models::MonitorState>,
+        was_online: Option<bool>,
         auth_expired_dropped_at: Option<i64>,
         login_rejected_queried: bool,
     }
@@ -446,6 +493,7 @@ fn run_daemon(
     let sink_acct_id = Arc::clone(&active_account_id);
     let sink_self_service_state = Arc::clone(&latest_self_service);
     let sink_update_state = Arc::clone(&latest_update);
+    let sink_lab_vps_state = Arc::clone(&latest_lab_vps);
     let sink_self_service_mgr = Arc::clone(&self_service_mgr);
     let sink_hook = Arc::new(Mutex::new(SelfServiceHookState::default()));
 
@@ -499,6 +547,7 @@ fn run_daemon(
             let campus_ip = snapshot.metrics.effective_campus_ip().to_string();
             match snapshot.state {
                 models::MonitorState::Offline => {
+                    hook.was_online = Some(false);
                     if snapshot.reason == Some(models::DisconnectReason::AuthExpired)
                         && hook.auth_expired_dropped_at.is_none()
                     {
@@ -516,6 +565,8 @@ fn run_daemon(
                     }
                 }
                 models::MonitorState::Online => {
+                    let transitioned_online = hook.was_online == Some(false);
+                    hook.was_online = Some(true);
                     hook.login_rejected_queried = false;
                     if let Some(dropped_at) = hook.auth_expired_dropped_at.take() {
                         Some(self_service::FetchTrigger::PostReconnect {
@@ -526,13 +577,15 @@ fn run_daemon(
                         prev,
                         Some(models::MonitorState::Verifying)
                             | Some(models::MonitorState::Authenticating)
-                    ) {
+                    ) || transitioned_online
+                    {
                         Some(self_service::FetchTrigger::SessionEstablished)
                     } else {
                         None
                     }
                 }
                 models::MonitorState::Paused | models::MonitorState::Stopped => {
+                    hook.was_online = Some(false);
                     hook.auth_expired_dropped_at = None;
                     hook.login_rejected_queried = false;
                     None
@@ -558,6 +611,10 @@ fn run_daemon(
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
+        let vps_state = sink_lab_vps_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         sink_ipc.broadcast_snapshot(ipc::SnapshotEnvelope {
             snapshot,
             online_since_unix: online_ts,
@@ -566,6 +623,7 @@ fn run_daemon(
             active_account_id: active_id,
             self_service: ss_state,
             update: upd_state,
+            lab_vps: vps_state,
         });
 
         if let Some(trigger) = maybe_trigger {
@@ -587,6 +645,7 @@ fn run_daemon(
         let acct_id_ref = Arc::clone(&active_account_id);
         let shared_ss = Arc::clone(&latest_self_service);
         let shared_upd = Arc::clone(&latest_update);
+        let shared_vps = Arc::clone(&latest_lab_vps);
         let ipc = Arc::clone(&ipc_server);
         std::thread::Builder::new()
             .name("traffic-sampler".to_string())
@@ -630,6 +689,7 @@ fn run_daemon(
                                     .map(|g| g.clone())
                                     .unwrap_or_default(),
                                 update: shared_upd.lock().map(|g| g.clone()).unwrap_or_default(),
+                                lab_vps: shared_vps.lock().map(|g| g.clone()).unwrap_or_default(),
                             });
                         }
                     }
@@ -707,6 +767,8 @@ fn run_daemon(
         traffic_tracker: Arc::clone(&traffic_tracker),
         latest_traffic: Arc::clone(&latest_traffic),
         self_service: Arc::clone(&self_service_mgr),
+        lab_vps: Arc::clone(&lab_vps_mgr),
+        latest_lab_vps: Arc::clone(&latest_lab_vps),
         updater: Arc::clone(&updater_mgr),
         show_ui: Box::new(move |target| show_or_spawn_ui(&child, &endpoint, &ipc_for_show, target)),
     }));
@@ -885,6 +947,8 @@ struct DaemonCommands {
     traffic_tracker: Arc<Mutex<traffic::TrafficTracker>>,
     latest_traffic: Arc<Mutex<models::TrafficSummary>>,
     self_service: Arc<self_service::SelfServiceManager>,
+    lab_vps: Arc<lab_vps::LabVpsManager>,
+    latest_lab_vps: Arc<Mutex<Vec<models::LabVpsStatus>>>,
     updater: Arc<updater::UpdateManager>,
     show_ui: Box<dyn Fn(UiOpenTarget) -> Result<(), String> + Send + Sync>,
 }
@@ -977,13 +1041,45 @@ impl DaemonCommands {
         let gw_resolver = Arc::clone(&self.gateway_resolver);
         let ipc = Arc::clone(&self.ipc_server);
         let online_flag = Arc::clone(&self.is_online);
+        let lab_vps = Arc::clone(&self.lab_vps);
+        let shared_vps = Arc::clone(&self.latest_lab_vps);
+        let store_dir = self.store.app_dir.clone();
         let main_tid = self.main_tid;
         let _ = std::thread::Builder::new()
             .name("kick-online-device".to_string())
             .spawn(move || {
+                let cfg = config::SettingsStore {
+                    path: store_dir.join("config.json"),
+                    app_dir: store_dir,
+                }
+                .load();
+                let matched_vps_id = (!is_local)
+                    .then(|| {
+                        shared_vps
+                            .lock()
+                            .ok()
+                            .and_then(|list| {
+                                list.iter()
+                                    .find(|s| s.portal_ip.trim() == ip.trim())
+                                    .map(|s| s.vps_id.clone())
+                            })
+                            .or_else(|| {
+                                cfg.lab_vps_list
+                                    .iter()
+                                    .find(|v| v.host.trim() == ip.trim())
+                                    .map(|v| v.id.clone())
+                            })
+                    })
+                    .flatten();
+
                 if is_local {
                     let _ = authenticator::CampusAuthenticator::with_resolver(gw_resolver).logout();
+                } else if let Some(vid) = &matched_vps_id {
+                    // 若在「在线设备」中注销的是已登记的实验室服务器，像本机一样先由服务器直连 Dr.COM 网关执行 /drcom/logout，
+                    // 彻底规避仅靠 172.16.4.2 异步 CoA 偶发只踢掉单侧 BRAS 导致服务器仍残留在线的问题。
+                    let _ = lab_vps.try_direct_drcom_logout(&cfg, vid);
                 }
+
                 let res = ss.kick_device(&ip);
                 let ui_res = match &res {
                     Ok(_) => {
@@ -1002,13 +1098,30 @@ impl DaemonCommands {
                         Err(err.clone())
                     }
                 };
-                ipc.broadcast_kick_result(ip, is_local, ui_res);
+                ipc.broadcast_kick_result(ip.clone(), is_local, ui_res);
                 if main_tid != 0 {
                     post_thread_msg(main_tid, WM_TRAY_REFRESH);
                 }
-                // 若本机此前因并发满额而处于未联网状态，踢掉其他占线设备后自动触发一次重连检测
-                if !is_local && res.is_ok() && !online_flag.load(Ordering::Acquire) {
-                    let _ = ctrl.force_check();
+                if !is_local && res.is_ok() {
+                    // 若刚才 SSH 直连未直接确认离线（例如首次未配 SSH），再补一次静默 probe 对账左卡状态
+                    if let Some(vid) = matched_vps_id {
+                        let still_marked_online = shared_vps
+                            .lock()
+                            .ok()
+                            .and_then(|list| {
+                                list.iter()
+                                    .find(|s| s.vps_id == vid)
+                                    .map(|s| s.state == models::VpsNetState::Online)
+                            })
+                            .unwrap_or(false);
+                        if still_marked_online {
+                            let _ = lab_vps.spawn_probe(cfg, vid, true);
+                        }
+                    }
+                    // 若本机此前因并发满额而处于未联网状态，踢掉其他占线设备后自动触发一次重连检测
+                    if !online_flag.load(Ordering::Acquire) {
+                        let _ = ctrl.force_check();
+                    }
                 }
             });
         Ok(())
@@ -1039,6 +1152,22 @@ impl DaemonCommands {
             KickDevice { ip, is_local } => {
                 self.kick_device(ip, is_local)?;
             }
+            ProbeVps { vps_id, silent } => {
+                let cfg = self.store.load();
+                self.lab_vps.spawn_probe(cfg, vps_id, silent)?;
+            }
+            ProbeAllVps { silent } => {
+                let cfg = self.store.load();
+                self.lab_vps.probe_all(cfg, silent);
+            }
+            LoginVps { vps_id, account_id } => {
+                let cfg = self.store.load();
+                self.lab_vps.spawn_login(cfg, vps_id, account_id)?;
+            }
+            LogoutVps { vps_id, force } => {
+                let cfg = self.store.load();
+                self.lab_vps.spawn_logout(cfg, vps_id, force)?;
+            }
             CheckUpdate { manual } => {
                 self.updater.request_check(manual);
             }
@@ -1066,6 +1195,8 @@ impl DaemonCommands {
                 self.gateway_resolver
                     .update_config(settings.campus_zone, &settings.custom_portal_url);
                 self.sync_active_account_state(&settings);
+                // 在管理器锁内同步配置并广播，避免与并发完成的 VPS 操作乱序覆盖
+                self.lab_vps.broadcast_current(&settings.lab_vps_list);
                 if password_changed {
                     self.self_service.notify_credential_updated();
                 }

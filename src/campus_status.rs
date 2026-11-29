@@ -13,13 +13,19 @@ use crate::portal_gateway::{probe_chkstatus_once, PortalGatewayResolver};
 
 pub const CHKSTATUS_URL: &str = "https://yc.gxnu.edu.cn/drcom/chkstatus";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CampusStatusInfo {
     pub online: bool,
     /// 门户侧看到的真实校园网 IPv4（例如经路由器或 TUN 出口后的 `172.16.x.x`）。
     pub portal_ip: Option<String>,
     /// 本次响应所属的网关简短名称（如 `"育才网关"` / `"雁山网关"`）。
     pub gateway_label: Option<String>,
+    /// 门户返回的当前在线学号/账号（`uid` 或 `AC`，仅 `online == true` 时有效）。
+    pub portal_uid: Option<String>,
+    /// 门户返回的当前在线出口编码（`ispid`：`"0"` 校园网 / `"1"` 电信 / `"2"` 联通 / `"3"` 移动 / `"4"` 广电）。
+    pub portal_carrier: Option<String>,
+    /// 门户返回的运营商公网出口 IPv4（`opip`，如 `"182.91.186.17"`）。
+    pub public_ip: Option<String>,
 }
 
 enum ProbeTarget {
@@ -216,6 +222,7 @@ pub fn parse_chkstatus_detail(text: &str) -> Option<CampusStatusInfo> {
     if !matches!(number, 0 | 1) {
         return None;
     }
+    let online = number == 1;
     let portal_ip = ["v46ip", "v4ip", "lip", "ss5"].into_iter().find_map(|key| {
         value
             .get(key)
@@ -224,10 +231,49 @@ pub fn parse_chkstatus_detail(text: &str) -> Option<CampusStatusInfo> {
             .filter(|ip| is_valid_portal_ipv4(ip))
             .map(str::to_string)
     });
+    let portal_uid = if online {
+        ["uid", "AC"].into_iter().find_map(|key| {
+            value
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(|s| s.split('@').next().unwrap_or(s).trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+    } else {
+        None
+    };
+    let portal_carrier = if online {
+        value.get("ispid").and_then(|v| {
+            if let Some(n) = v.as_i64() {
+                (0..=4).contains(&n).then(|| n.to_string())
+            } else {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| matches!(*s, "0" | "1" | "2" | "3" | "4"))
+                    .map(str::to_string)
+            }
+        })
+    } else {
+        None
+    };
+    let public_ip = if online {
+        value
+            .get("opip")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|ip| is_valid_portal_ipv4(ip))
+            .map(str::to_string)
+    } else {
+        None
+    };
     Some(CampusStatusInfo {
-        online: number == 1,
+        online,
         portal_ip,
         gateway_label: None,
+        portal_uid,
+        portal_carrier,
+        public_ip,
     })
 }
 
@@ -295,5 +341,16 @@ mod tests {
     #[test]
     fn bare_json_without_callback_is_accepted() {
         assert_eq!(parse_chkstatus(r#"{"result":1}"#), Some(true));
+    }
+
+    #[test]
+    fn extracts_uid_ispid_and_opip_from_online_chkstatus() {
+        let body = r#"dr1002({"result":1,"v46ip":"172.18.121.35","uid":"2024010615","AC":"2024010615","ispid":2,"opip":"182.91.186.17"});"#;
+        let detail = parse_chkstatus_detail(body).unwrap();
+        assert!(detail.online);
+        assert_eq!(detail.portal_ip.as_deref(), Some("172.18.121.35"));
+        assert_eq!(detail.portal_uid.as_deref(), Some("2024010615"));
+        assert_eq!(detail.portal_carrier.as_deref(), Some("2"));
+        assert_eq!(detail.public_ip.as_deref(), Some("182.91.186.17"));
     }
 }

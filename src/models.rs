@@ -333,6 +333,41 @@ impl RecentSession {
     }
 }
 
+/// 单台终端 IP 在当前自然月内的历史流量与会话统计（聚合自 `/Self/bill/getUserOnlineLog`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct IpMonthlyUsage {
+    pub ip: String,
+    /// 本月累计实际下行流量（MB）。
+    #[serde(default)]
+    pub down_mb: f64,
+    /// 本月累计实际上行流量（MB）。
+    #[serde(default)]
+    pub up_mb: f64,
+    /// 本月累计校园网计费流量（MB，运营商流量为 0 时兜底）。
+    #[serde(default)]
+    pub campus_mb: f64,
+    /// 本月历史会话次数。
+    #[serde(default)]
+    pub session_count: u32,
+    /// 本月历史累计在线秒数。
+    #[serde(default)]
+    pub total_duration_secs: u64,
+    /// 最近一次会话上线时间戳（毫秒）。
+    #[serde(default)]
+    pub last_seen_unix_ms: i64,
+}
+
+impl IpMonthlyUsage {
+    pub fn total_mb(&self) -> f64 {
+        let carrier = self.down_mb.max(0.0) + self.up_mb.max(0.0);
+        if carrier > 0.0 {
+            carrier
+        } else {
+            self.campus_mb.max(0.0)
+        }
+    }
+}
+
 /// 单次自助服务只读查询的完整白名单快照。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SelfServiceData {
@@ -347,11 +382,80 @@ pub struct SelfServiceData {
     pub online_devices: Vec<OnlineDevice>,
     #[serde(default)]
     pub recent_sessions: Vec<RecentSession>,
+    /// 本月按终端 IP 聚合的历史流量消耗与会话统计。
+    #[serde(default)]
+    pub ip_usage: Vec<IpMonthlyUsage>,
+    /// 月度完整上网明细（`/Self/bill/getUserOnlineLog`）是否已成功拉取。
+    #[serde(default)]
+    pub ip_usage_ready: bool,
     /// 本次快照拉取成功的 Unix 秒时间戳。
     pub fetched_at_unix: i64,
+    /// 仅冷启动从本地账单缓存预热时填写：缓存数据最后一次联网同步的 Unix 秒时间戳（实时同步成功后为 `None`）。
+    #[serde(default)]
+    pub cached_at_unix: Option<i64>,
 }
 
 impl SelfServiceData {
+    /// 若当前展示的是本地缓存数据，返回「缓存 · 3 小时前」式的时间标签；实时数据返回 `None`。
+    pub fn cache_age_label(&self, now_unix: i64) -> Option<String> {
+        let at = self.cached_at_unix?;
+        if at <= 0 {
+            return Some("缓存数据".to_string());
+        }
+        let secs = (now_unix - at).max(0);
+        let age = if secs < 60 {
+            "刚刚".to_string()
+        } else if secs < 3600 {
+            format!("{} 分钟前", secs / 60)
+        } else if secs < 86_400 {
+            format!("{} 小时前", secs / 3600)
+        } else {
+            format!("{} 天前", secs / 86_400)
+        };
+        Some(format!("缓存 · {age}"))
+    }
+
+    /// 缓存数据的完整说明文案（用于悬停提示）。
+    pub fn cache_hint(&self) -> Option<String> {
+        let at = self.cached_at_unix?;
+        let when = chrono::TimeZone::timestamp_opt(&chrono::Local, at, 0)
+            .single()
+            .filter(|_| at > 0)
+            .map(|dt| dt.format("%m-%d %H:%M").to_string())
+            .unwrap_or_else(|| "上次".to_string());
+        Some(format!(
+            "暂未连上校园网自助服务，当前显示的是 {when} 同步的本地缓存数据；连入校园网后会自动刷新"
+        ))
+    }
+
+    /// 当前快照是否已包含本次进程内的实时在线设备同步结果（区别于冷启动仅预热的本地月度账单缓存）。
+    pub fn has_live_snapshot(&self) -> bool {
+        self.fetched_at_unix > 0
+    }
+
+    /// 是否具备有效的账号流量圆环数据（实时同步结果，或本地缓存中非空的套餐/月度流量）。
+    pub fn has_traffic_summary(&self) -> bool {
+        self.fetched_at_unix > 0
+            || self.traffic.month_actual_total_mb() > 0.0
+            || self.traffic.campus_total_mb() > 0.0
+    }
+
+    pub fn usage_for_ip(&self, ip: &str) -> Option<&IpMonthlyUsage> {
+        let clean = ip.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        self.ip_usage.iter().find(|u| u.ip == clean)
+    }
+
+    pub fn matched_device(&self, ip: &str) -> Option<&OnlineDevice> {
+        let clean = ip.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        self.online_devices.iter().find(|d| d.ip == clean)
+    }
+
     /// 尝试在当前在线列表中匹配本机终端，返回对应的权威会话上线 Unix 秒时间戳。
     pub fn matched_local_since_unix(&self, local_campus_ip: &str) -> Option<i64> {
         let device = if !local_campus_ip.is_empty() {
@@ -592,6 +696,24 @@ pub fn mask_student_id(id: &str) -> String {
     }
 }
 
+/// 他人学号脱敏：只保留前 2 位与后 2 位（如 `2024010615` → `20******15`），
+/// 既便于实验室多人共享服务器时辨认同学，又不暴露年级与专业编码等可推断身份的中间段。
+pub fn mask_student_id_head_tail(id: &str) -> String {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let n = chars.len();
+    if n <= 3 {
+        return "*".repeat(n.max(3));
+    }
+    let keep = if n >= 8 { 2 } else { 1 };
+    let head: String = chars[..keep].iter().collect();
+    let tail: String = chars[n - keep..].iter().collect();
+    format!("{head}{}{tail}", "*".repeat(n - keep * 2))
+}
+
 /// 运营商编码转标准中文名称（与师大认证门户 `ISP_select` 严格一致）。
 pub fn carrier_display_name(carrier: &str) -> &'static str {
     match carrier {
@@ -614,6 +736,446 @@ fn normalize_carrier(raw: &str) -> String {
 
 fn default_auto_check_updates() -> bool {
     true
+}
+
+/// 实验室 VPS 的 SSH 身份认证模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VpsAuthMode {
+    /// 使用本机 SSH 免密密钥或 `~/.ssh/config` 配置（可选指定私钥路径）。
+    #[default]
+    KeyOrConfig,
+    /// 使用保存在 Windows 凭据管理器中的 SSH 登录密码。
+    Password,
+}
+
+impl VpsAuthMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::KeyOrConfig => "免密密钥",
+            Self::Password => "密码认证",
+        }
+    }
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+/// 实验室共享服务器（VPS）登记配置（不含 SSH 密码明文，密码独立存于 Windows 凭据管理器）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LabVpsProfile {
+    pub id: String,
+    /// 服务器备注名（如「4090 服务器」「A100 节点」）。
+    pub name: String,
+    /// 校园内网 IPv4、域名或 `~/.ssh/config` Host 别名。
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub ssh_port: u16,
+    /// SSH 登录用户名（走 `~/.ssh/config` Host 别名时允许留空）。
+    pub ssh_user: String,
+    pub auth_mode: VpsAuthMode,
+    /// 可选 SSH 私钥文件路径（仅 `KeyOrConfig` 模式下使用，留空走系统默认密钥）。
+    pub identity_file: String,
+    /// 该服务器默认选用的校园网账号 `AccountProfile::id`（为空或失效时回退到当前活跃账号）。
+    pub preferred_account_id: String,
+}
+
+impl Default for LabVpsProfile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            host: String::new(),
+            ssh_port: 22,
+            ssh_user: String::new(),
+            auth_mode: VpsAuthMode::KeyOrConfig,
+            identity_file: String::new(),
+            preferred_account_id: String::new(),
+        }
+    }
+}
+
+impl LabVpsProfile {
+    pub fn normalized(&self) -> Self {
+        let (parsed_user, parsed_host, parsed_port) = parse_ssh_target_input(&self.host)
+            .unwrap_or_else(|| (None, sanitize_ssh_host_token(&self.host), None));
+        let ssh_user = if !self.ssh_user.trim().is_empty() {
+            sanitize_ssh_user_token(&self.ssh_user)
+        } else {
+            parsed_user.unwrap_or_default()
+        };
+        let raw_port = if self.ssh_port == 0 || self.ssh_port == 22 {
+            parsed_port.unwrap_or(22)
+        } else {
+            self.ssh_port
+        };
+        Self {
+            id: self.id.trim().to_string(),
+            name: self.name.trim().to_string(),
+            host: parsed_host,
+            ssh_port: if raw_port == 0 { 22 } else { raw_port },
+            ssh_user,
+            auth_mode: self.auth_mode,
+            identity_file: self
+                .identity_file
+                .trim()
+                .trim_matches('"')
+                .trim()
+                .to_string(),
+            preferred_account_id: self.preferred_account_id.trim().to_string(),
+        }
+    }
+
+    pub fn ssh_destination(&self) -> String {
+        let user = self.ssh_user.trim();
+        let host = self.host.trim();
+        if user.is_empty() {
+            host.to_string()
+        } else {
+            format!("{user}@{host}")
+        }
+    }
+
+    pub fn ssh_endpoint_label(&self) -> String {
+        let dest = self.ssh_destination();
+        if self.ssh_port == 22 || self.ssh_port == 0 {
+            dest
+        } else {
+            format!("{dest}:{}", self.ssh_port)
+        }
+    }
+
+    /// 生成可直接粘贴到终端执行的 `ssh` 登录命令。
+    pub fn ssh_cli_command(&self) -> String {
+        let mut parts = vec!["ssh".to_string()];
+        if self.ssh_port != 0 && self.ssh_port != 22 {
+            parts.push("-p".to_string());
+            parts.push(self.ssh_port.to_string());
+        }
+        let key = self.identity_file.trim();
+        if self.auth_mode == VpsAuthMode::KeyOrConfig && !key.is_empty() {
+            parts.push("-i".to_string());
+            if key.contains(' ') {
+                parts.push(format!("\"{key}\""));
+            } else {
+                parts.push(key.to_string());
+            }
+        }
+        parts.push(self.ssh_destination());
+        parts.join(" ")
+    }
+
+    pub fn display_name(&self) -> String {
+        let name = self.name.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+        let ep = self.ssh_endpoint_label();
+        if !ep.is_empty() {
+            ep
+        } else {
+            "未命名服务器".to_string()
+        }
+    }
+}
+
+fn sanitize_ssh_host_token(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('-');
+    trimmed
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect()
+}
+
+fn sanitize_ssh_user_token(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('-');
+    trimmed
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control() && *c != '@')
+        .collect()
+}
+
+/// 智能解析用户输入的服务器地址或粘贴的完整 `ssh` 命令，如：
+/// - `172.16.24.88`
+/// - `ubuntu@172.16.24.88:2222`
+/// - `ssh -p 2222 ubuntu@172.16.24.88`
+pub fn parse_ssh_target_input(raw: &str) -> Option<(Option<String>, String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut port_opt: Option<u16> = None;
+    let mut user_opt: Option<String> = None;
+    let mut target_tok: Option<&str> = None;
+
+    let mut idx = 0usize;
+    if tokens
+        .first()
+        .is_some_and(|t| t.eq_ignore_ascii_case("ssh") || t.eq_ignore_ascii_case("ssh.exe"))
+    {
+        idx = 1;
+    }
+
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok == "-p" {
+            if let Some(next) = tokens.get(idx + 1) {
+                if let Ok(p) = next.parse::<u16>() {
+                    if p > 0 {
+                        port_opt = Some(p);
+                    }
+                }
+                idx += 2;
+                continue;
+            }
+        } else if let Some(rest) = tok.strip_prefix("-p") {
+            if let Ok(p) = rest.parse::<u16>() {
+                if p > 0 {
+                    port_opt = Some(p);
+                }
+                idx += 1;
+                continue;
+            }
+        } else if tok == "-l" {
+            if let Some(next) = tokens.get(idx + 1) {
+                let u = sanitize_ssh_user_token(next);
+                if !u.is_empty() {
+                    user_opt = Some(u);
+                }
+                idx += 2;
+                continue;
+            }
+        } else if matches!(tok, "-i" | "-o" | "-J" | "-F") {
+            idx += 2;
+            continue;
+        } else if tok.starts_with('-') {
+            idx += 1;
+            continue;
+        } else if target_tok.is_none() {
+            target_tok = Some(tok);
+        }
+        idx += 1;
+    }
+
+    let raw_target = target_tok?;
+    let without_scheme = raw_target
+        .strip_prefix("ssh://")
+        .or_else(|| raw_target.strip_prefix("SSH://"))
+        .unwrap_or(raw_target)
+        .trim_end_matches('/');
+
+    let (maybe_user, host_port) = match without_scheme.rsplit_once('@') {
+        Some((u, hp)) => {
+            let clean_u = sanitize_ssh_user_token(u);
+            (
+                if clean_u.is_empty() {
+                    None
+                } else {
+                    Some(clean_u)
+                },
+                hp,
+            )
+        }
+        None => (None, without_scheme),
+    };
+    if maybe_user.is_some() {
+        user_opt = maybe_user;
+    }
+
+    let (host_part, inline_port) = if let Some(bracketed) = host_port.strip_prefix('[') {
+        if let Some((ipv6, rest)) = bracketed.split_once(']') {
+            let p = rest
+                .strip_prefix(':')
+                .and_then(|s| s.parse::<u16>().ok())
+                .filter(|&p| p > 0);
+            (format!("[{ipv6}]"), p)
+        } else {
+            (host_port.to_string(), None)
+        }
+    } else if host_port.matches(':').count() == 1 {
+        let (h, p_str) = host_port.rsplit_once(':').unwrap();
+        if let Ok(p) = p_str.parse::<u16>() {
+            (h.to_string(), (p > 0).then_some(p))
+        } else {
+            (host_port.to_string(), None)
+        }
+    } else {
+        (host_port.to_string(), None)
+    };
+
+    if inline_port.is_some() && port_opt.is_none() {
+        port_opt = inline_port;
+    }
+
+    let clean_host = sanitize_ssh_host_token(&host_part);
+    if clean_host.is_empty() {
+        return None;
+    }
+    Some((user_opt, clean_host, port_opt))
+}
+
+/// 实验室 VPS 校园网实时运行状态枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VpsNetState {
+    #[default]
+    Unknown,
+    Checking,
+    Authenticating,
+    LoggingOut,
+    Online,
+    Offline,
+    SshError,
+}
+
+impl VpsNetState {
+    pub const fn is_busy(self) -> bool {
+        matches!(
+            self,
+            Self::Checking | Self::Authenticating | Self::LoggingOut
+        )
+    }
+}
+
+/// 共享 VPS 当前在线会话的账号归属判定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VpsSessionOwner {
+    #[default]
+    Unknown,
+    /// 已由校园网自助服务确认属于本人保存的学号（或本次刚由本助手登录）。
+    CurrentUser,
+    /// 自助服务确认不在本人已保存学号的在线设备中，即实验室其他同学已登录。
+    OtherUser,
+}
+
+/// 单台实验室 VPS 的最近一次检测/操作状态快照（由守护进程通过 IPC 推送）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabVpsStatus {
+    pub vps_id: String,
+    pub state: VpsNetState,
+    #[serde(default)]
+    pub portal_ip: String,
+    #[serde(default)]
+    pub gateway_label: String,
+    #[serde(default)]
+    pub rtt_ms: Option<u64>,
+    #[serde(default)]
+    pub owner: VpsSessionOwner,
+    #[serde(default)]
+    pub owner_account_label: String,
+    /// 门户 `chkstatus` 直接返回的当前在线脱敏学号（如 `"20******15"`）。
+    #[serde(default)]
+    pub online_uid_masked: String,
+    /// 门户 `chkstatus` 直接返回的当前在线出口中文名（如 `"中国联通"`、`"校园网"`）。
+    #[serde(default)]
+    pub online_carrier: String,
+    /// 门户 `chkstatus` 返回的当前公网出口 IPv4（如 `"182.91.186.17"`）。
+    #[serde(default)]
+    pub public_ip: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub updated_at_unix: Option<i64>,
+}
+
+impl LabVpsStatus {
+    /// 提取在线状态下的「账号 · 运营商」展示标签（如 `"联通宽带 · 联通"`、`"科研号 · 电信"`、`"20******15 · 联通"`）。
+    pub fn online_account_carrier_tag(&self) -> String {
+        let (acct_raw, suffix_car) = split_account_and_carrier_hint(&self.owner_account_label);
+        let car = short_carrier_tag_opt(&self.online_carrier)
+            .or_else(|| suffix_car.and_then(short_carrier_tag_opt))
+            .unwrap_or("");
+        let uid = self.online_uid_masked.trim();
+
+        match self.owner {
+            VpsSessionOwner::CurrentUser => {
+                if !acct_raw.is_empty() && !is_carrier_only_label(acct_raw) {
+                    if car.is_empty() {
+                        acct_raw.to_string()
+                    } else {
+                        format!("{acct_raw} · {car}")
+                    }
+                } else if !uid.is_empty() && !car.is_empty() {
+                    format!("{uid} · {car}")
+                } else if !car.is_empty() {
+                    format!("本人 · {car}")
+                } else if !uid.is_empty() {
+                    uid.to_string()
+                } else {
+                    "本人在线".to_string()
+                }
+            }
+            VpsSessionOwner::OtherUser => {
+                if !uid.is_empty() && !car.is_empty() {
+                    format!("{uid} · {car}")
+                } else if !uid.is_empty() {
+                    format!("同学 {uid}")
+                } else if !car.is_empty() {
+                    format!("同学 · {car}")
+                } else {
+                    "同学已登".to_string()
+                }
+            }
+            VpsSessionOwner::Unknown => {
+                if !uid.is_empty() && !car.is_empty() {
+                    format!("{uid} · {car}")
+                } else if !car.is_empty() {
+                    format!("在线 · {car}")
+                } else if !uid.is_empty() {
+                    uid.to_string()
+                } else {
+                    "校园网在线".to_string()
+                }
+            }
+        }
+    }
+}
+
+fn split_account_and_carrier_hint(raw: &str) -> (&str, Option<&str>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ("", None);
+    }
+    let (left, hint) = if let Some((l, r)) = trimmed.rsplit_once('（') {
+        (l.trim(), Some(r.trim_end_matches('）').trim()))
+    } else if let Some((l, r)) = trimmed.split_once(" · ") {
+        (l.trim(), Some(r.trim()))
+    } else {
+        (trimmed, None)
+    };
+    let acct_base = left.split_once(" (").map(|(a, _)| a.trim()).unwrap_or(left);
+    (acct_base, hint.filter(|s| !s.is_empty()))
+}
+
+fn short_carrier_tag_opt(raw: &str) -> Option<&str> {
+    match raw.trim() {
+        "" => None,
+        "1" | "中国电信" | "电信" => Some("电信"),
+        "2" | "中国联通" | "联通" => Some("联通"),
+        "3" | "中国移动" | "移动" => Some("移动"),
+        "4" | "广电网络" | "广电" => Some("广电"),
+        "0" | "校园网" => Some("校园网"),
+        other => Some(other),
+    }
+}
+
+fn is_carrier_only_label(s: &str) -> bool {
+    matches!(
+        s.trim(),
+        "中国电信"
+            | "中国联通"
+            | "中国移动"
+            | "广电网络"
+            | "校园网"
+            | "电信"
+            | "联通"
+            | "移动"
+            | "广电"
+    )
 }
 
 /// 规范化用户手动输入的自定义网关地址（支持直接输 `192.168.125.21`、`http://192.168.125.21` 或粘贴完整 `/drcom/login?...` 链接）。
@@ -727,6 +1289,9 @@ pub struct Settings {
     /// 当前活跃账号的 `AccountProfile::id`。
     #[serde(default)]
     pub active_account_id: String,
+    /// 登记的实验室共享 VPS 服务器列表。
+    #[serde(default)]
+    pub lab_vps_list: Vec<LabVpsProfile>,
 }
 
 impl Default for Settings {
@@ -750,6 +1315,7 @@ impl Default for Settings {
             skipped_update_version: String::new(),
             accounts: Vec::new(),
             active_account_id: String::new(),
+            lab_vps_list: Vec::new(),
         }
     }
 }
@@ -812,6 +1378,33 @@ impl Settings {
         let custom_portal_url = normalize_custom_portal_origin(&self.custom_portal_url)
             .unwrap_or_else(|| self.custom_portal_url.trim().to_string());
 
+        let mut lab_vps_list: Vec<LabVpsProfile> = Vec::with_capacity(self.lab_vps_list.len());
+        let mut seen_vps_ids = std::collections::HashSet::new();
+        for (idx, raw_vps) in self.lab_vps_list.iter().enumerate() {
+            let mut v = raw_vps.normalized();
+            if v.host.is_empty() {
+                continue;
+            }
+            if v.id.is_empty() || seen_vps_ids.contains(&v.id) {
+                let mut n = idx + 1;
+                loop {
+                    let candidate = format!("vps-{n}");
+                    if !seen_vps_ids.contains(&candidate) {
+                        v.id = candidate;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+            if !v.preferred_account_id.is_empty()
+                && !accounts.iter().any(|a| a.id == v.preferred_account_id)
+            {
+                v.preferred_account_id.clear();
+            }
+            seen_vps_ids.insert(v.id.clone());
+            lab_vps_list.push(v);
+        }
+
         Self {
             student_id,
             carrier,
@@ -835,7 +1428,72 @@ impl Settings {
                 .to_string(),
             accounts,
             active_account_id,
+            lab_vps_list,
         }
+    }
+
+    pub fn find_vps(&self, id: &str) -> Option<&LabVpsProfile> {
+        self.lab_vps_list.iter().find(|v| v.id == id)
+    }
+
+    pub fn upsert_vps(&mut self, profile: LabVpsProfile) {
+        let profile = profile.normalized();
+        if let Some(existing) = self.lab_vps_list.iter_mut().find(|v| v.id == profile.id) {
+            *existing = profile;
+        } else {
+            self.lab_vps_list.push(profile);
+        }
+        *self = self.normalized();
+    }
+
+    pub fn remove_vps(&mut self, vps_id: &str) -> Option<LabVpsProfile> {
+        let pos = self.lab_vps_list.iter().position(|v| v.id == vps_id)?;
+        let removed = self.lab_vps_list.remove(pos);
+        *self = self.normalized();
+        Some(removed)
+    }
+
+    /// 构建已登记实验室服务器的 `IP -> 服务器备注` 映射表（同时覆盖 `host` 与运行时探测到的校园网 `portal_ip`；若未填备注则值为空串，仍标记该 IP 属于已登记服务器）。
+    pub fn vps_remarks_by_ip(
+        &self,
+        statuses: Option<&std::collections::HashMap<String, LabVpsStatus>>,
+    ) -> std::collections::HashMap<String, String> {
+        let mut map = std::collections::HashMap::new();
+        for vps in &self.lab_vps_list {
+            let remark = vps.name.trim();
+            let host = vps.host.trim();
+            let label_for = |ip: &str| -> String {
+                if !remark.is_empty() {
+                    remark.to_string()
+                } else if !host.is_empty() && host != ip {
+                    host.to_string()
+                } else {
+                    String::new()
+                }
+            };
+            if !host.is_empty() {
+                map.entry(host.to_string())
+                    .or_insert_with(|| label_for(host));
+            }
+            if let Some(st) = statuses.and_then(|m| m.get(&vps.id)) {
+                let pip = st.portal_ip.trim();
+                if !pip.is_empty() {
+                    map.insert(pip.to_string(), label_for(pip));
+                }
+            }
+        }
+        map
+    }
+
+    /// 返回某台实验室 VPS 应当使用的校园网账号（优先其绑定的指定账号，未绑定或已删时回退当前活跃账号）。
+    pub fn resolve_vps_account(&self, vps: &LabVpsProfile) -> Option<&AccountProfile> {
+        let pref = vps.preferred_account_id.trim();
+        if !pref.is_empty() {
+            if let Some(found) = self.find_account(pref) {
+                return Some(found);
+            }
+        }
+        self.active_account()
     }
 
     pub fn active_account(&self) -> Option<&AccountProfile> {
@@ -975,6 +1633,34 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_self_service_data_reports_its_age_and_live_data_does_not() {
+        let now = 1_795_900_000i64;
+        let mut d = SelfServiceData {
+            fetched_at_unix: now,
+            ..Default::default()
+        };
+        assert_eq!(d.cache_age_label(now), None);
+        assert!(d.cache_hint().is_none());
+        d.fetched_at_unix = 0;
+        d.cached_at_unix = Some(now - 3 * 3600 - 5);
+        assert_eq!(d.cache_age_label(now).as_deref(), Some("缓存 · 3 小时前"));
+        d.cached_at_unix = Some(now - 2 * 86_400);
+        assert_eq!(d.cache_age_label(now).as_deref(), Some("缓存 · 2 天前"));
+        d.cached_at_unix = Some(now - 20);
+        assert_eq!(d.cache_age_label(now).as_deref(), Some("缓存 · 刚刚"));
+        assert!(d.cache_hint().unwrap().contains("本地缓存"));
+    }
+
+    #[test]
+    fn labmate_student_id_mask_hides_grade_and_major_segments() {
+        assert_eq!(mask_student_id_head_tail("2024010615"), "20******15");
+        assert_eq!(mask_student_id_head_tail(" 20230900887 "), "20*******87");
+        assert_eq!(mask_student_id_head_tail("12345"), "1***5");
+        assert_eq!(mask_student_id_head_tail("abc"), "***");
+        assert_eq!(mask_student_id_head_tail(""), "");
+    }
 
     #[test]
     fn auth_ip_prefers_portal_ip_and_skips_virtual_tunnel_ips() {
@@ -1152,5 +1838,92 @@ mod tests {
             settings.reusable_cred_account_id("2024888888", |_| true),
             None
         );
+    }
+
+    #[test]
+    fn parses_ssh_targets_and_preserves_update_check_default() {
+        assert_eq!(
+            parse_ssh_target_input("ssh -p 2222 ubuntu@172.16.24.88"),
+            Some((Some("ubuntu".into()), "172.16.24.88".into(), Some(2222)))
+        );
+        assert_eq!(
+            parse_ssh_target_input("lab@172.16.24.90:6022"),
+            Some((Some("lab".into()), "172.16.24.90".into(), Some(6022)))
+        );
+        assert_eq!(
+            parse_ssh_target_input("172.16.24.91"),
+            Some((None, "172.16.24.91".into(), None))
+        );
+        // 拒绝纯选项字符串注入
+        assert_eq!(parse_ssh_target_input("-oProxyCommand=calc"), None);
+
+        // 缺省保持开启自动检查更新，显式关闭时完整保留用户选择
+        let legacy_cfg = r#"{"student_id":"20240001"}"#;
+        let migrated = serde_json::from_str::<Settings>(legacy_cfg)
+            .unwrap()
+            .normalized();
+        assert!(migrated.auto_check_updates);
+
+        let disabled_cfg = r#"{"student_id":"20240001","auto_check_updates":false}"#;
+        let disabled = serde_json::from_str::<Settings>(disabled_cfg)
+            .unwrap()
+            .normalized();
+        assert!(!disabled.auto_check_updates);
+    }
+
+    #[test]
+    fn formats_online_vps_account_and_carrier_tag_cleanly() {
+        // 1. 刚由助手点击登录后（括号后缀 + 自定义备注）
+        let s1 = LabVpsStatus {
+            state: VpsNetState::Online,
+            owner: VpsSessionOwner::CurrentUser,
+            owner_account_label: "联通宽带（中国联通）".into(),
+            online_uid_masked: "20******15".into(),
+            online_carrier: "中国联通".into(),
+            ..Default::default()
+        };
+        assert_eq!(s1.online_account_carrier_tag(), "联通宽带 · 联通");
+
+        // 2. 探测归属命中本人其他备注账号（圆点分隔）
+        let s2 = LabVpsStatus {
+            state: VpsNetState::Online,
+            owner: VpsSessionOwner::CurrentUser,
+            owner_account_label: "科研号 · 中国电信".into(),
+            online_uid_masked: "20******88".into(),
+            online_carrier: "中国电信".into(),
+            ..Default::default()
+        };
+        assert_eq!(s2.online_account_carrier_tag(), "科研号 · 电信");
+
+        // 3. 未填备注（名称退化为纯运营商）时自动用脱敏学号 + 运营商，避免「联通 · 联通」重复
+        let s3 = LabVpsStatus {
+            state: VpsNetState::Online,
+            owner: VpsSessionOwner::CurrentUser,
+            owner_account_label: "中国联通（中国联通）".into(),
+            online_uid_masked: "20******15".into(),
+            online_carrier: "中国联通".into(),
+            ..Default::default()
+        };
+        assert_eq!(s3.online_account_carrier_tag(), "20******15 · 联通");
+
+        // 4. 其他同学登录时展示同学脱敏学号 + 运营商
+        let s4 = LabVpsStatus {
+            state: VpsNetState::Online,
+            owner: VpsSessionOwner::OtherUser,
+            owner_account_label: "20******66 · 中国移动".into(),
+            online_uid_masked: "20******66".into(),
+            online_carrier: "中国移动".into(),
+            ..Default::default()
+        };
+        assert_eq!(s4.online_account_carrier_tag(), "20******66 · 移动");
+
+        // 5. 门户未回传 online_carrier 时从 owner_account_label 后缀提取运营商
+        let s5 = LabVpsStatus {
+            state: VpsNetState::Online,
+            owner: VpsSessionOwner::CurrentUser,
+            owner_account_label: "备用号（校园网）".into(),
+            ..Default::default()
+        };
+        assert_eq!(s5.online_account_carrier_tag(), "备用号 · 校园网");
     }
 }

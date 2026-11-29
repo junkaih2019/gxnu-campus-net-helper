@@ -457,6 +457,19 @@ fn portal_reply(text: &str) -> Option<(bool, String, String)> {
     Some((success, describe(&payload, success), code_of(&payload)))
 }
 
+/// 解析门户登录/注销响应并对敏感字段脱敏，返回 `(success, message, code)`。
+pub(crate) fn parse_drcom_reply_sanitized(
+    text: &str,
+    secrets: &[&str],
+) -> Option<(bool, String, String)> {
+    let (success, message, code) = portal_reply(text)?;
+    Some((
+        success,
+        sanitize(&message, secrets),
+        sanitize(&code, secrets),
+    ))
+}
+
 #[cfg(test)]
 fn parse_portal_reply(text: &str) -> (bool, String, String) {
     portal_reply(text).unwrap_or_else(|| (false, "无法识别认证服务器响应".into(), String::new()))
