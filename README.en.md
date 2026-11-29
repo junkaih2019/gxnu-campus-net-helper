@@ -2,7 +2,7 @@
   <img src="docs/images/app-icon-v2-qinglan.png" width="88" height="88" alt="GXNU Campus Network Helper icon">
 </p>
 <h1 align="center">GXNU Campus Network Helper</h1>
-<p align="center">A lightweight Windows tray app for Guangxi Normal University’s Dr.COM campus network — multi-campus auto-reconnect (Yucai / Yanshan / Wangcheng), live traffic & device management, and 1-click multi-account switching</p>
+<p align="center">A lightweight Windows tray app for Guangxi Normal University’s Dr.COM campus network — multi-campus auto-reconnect (Yucai / Yanshan / Wangcheng), live traffic & device management, lab server 1-click sign-in, and multi-account switching</p>
 <p align="center"><a href="README.md">简体中文</a> · <strong>English</strong></p>
 <p align="center">
   <a href="https://github.com/junkaih2019/gxnu-campus-net-helper/releases/latest"><strong>⬇️ Download Portable Windows x64 (.exe)</strong></a>
@@ -20,19 +20,23 @@
 ## ✨ Interface Overview
 
 <p align="center">
-  <img src="docs/images/readme-overview-light.png" alt="GXNU Campus Network Helper unified interface showcase (Main Dashboard, Quick Tray Flyout, Multi-Account Settings, Context Menu & 5-State Tray)">
+  <img src="docs/images/readme-overview-light.png" alt="GXNU Campus Network Helper v0.2.9 unified interface showcase (Main Dashboard, Lab Shared Server Management, Quick Tray Flyout, Context Menu & 5-State Tray)">
 </p>
 
 <details>
-<summary>🖼️ Expand individual screenshots (Light / Dark Dashboard, Tray Flyout, Context Menu & Settings Center)</summary>
+<summary>🖼️ Expand individual screenshots (Light / Dark Dashboard, Lab Server Management, Settings Center & Tray Flyout)</summary>
 
-| Light Dashboard (Carrier view) | Dark Dashboard (Carrier view) |
+| Light Dashboard (Traffic + Devices) | Dark Dashboard (Lab Server Quick Card) |
 | :---: | :---: |
-| [![Light dashboard](docs/images/main-window-light.png)](docs/images/main-window-light.png) | [![Dark dashboard](docs/images/main-window.png)](docs/images/main-window.png) |
+| [![Light dashboard](docs/images/main-window-light.png)](docs/images/main-window-light.png) | [![Dark dashboard lab servers](docs/images/main-window.png)](docs/images/main-window.png) |
 
-| Campus Quota & Multi-device Management | Settings Center (Multi-account & 5 Exits) |
+| Lab Shared Server Management (`Server`) | Campus Quota & Multi-device View |
 | :---: | :---: |
-| [![Campus quota & multi-device view](docs/images/main-window-campus.png)](docs/images/main-window-campus.png) | [![Settings Center multi-account](docs/images/settings-dark.png)](docs/images/settings-dark.png) |
+| [![Lab server management](docs/images/lab-servers-light.png)](docs/images/lab-servers-light.png) | [![Campus quota & multi-device view](docs/images/main-window-campus.png)](docs/images/main-window-campus.png) |
+
+| Settings Center (Dark · Multi-account & 5 Exits) | Settings Center (Light · Multi-account & 5 Exits) |
+| :---: | :---: |
+| [![Settings Center dark](docs/images/settings-dark.png)](docs/images/settings-dark.png) | [![Settings Center light](docs/images/settings-light.png)](docs/images/settings-light.png) |
 
 | Left-click · Quick Tray Flyout | Right-click · Context Menu |
 | :---: | :---: |
@@ -44,14 +48,13 @@
 
 ## 💡 Key Features
 
-- 🔄 **Zero-Config Multi-Campus Auto-Reconnect**: Automatically discovers and switches across **Yucai / Yanshan / Wangcheng** Dr.COM gateways (with an optional custom gateway fallback), signing back in after sleep/wake, Wi-Fi switches, or session timeouts with clear diagnostics.
-- 📊 **Live Traffic & Device Sign-Out**: Syncs with GXNU Self-Service to toggle **Carrier throughput / Campus quota** with instant local incremental caching, inspect recent session history, deduplicate dual-BRAS sessions, and **sign out (`注销`) occupying devices** in one click.
-- 🖥️ **Lab Shared Server Management (`Server`)**: Auto-discovers campus/LAN Ubuntu servers from `~/.ssh/config` for agentless SSH campus network probing, per-server account selection, ownership-verified sign-out (preventing accidental disconnection of labmates), and per-server monthly traffic tracking.
-- ⚡ **Instant Left-click Tray Flyout**: Single-click the tray icon for a minimalist native flyout to switch accounts, inspect traffic, sign out devices, and check stability without opening the main window.
+- 🔄 **Zero-Config Multi-Campus Auto-Reconnect**: Automatically discovers and switches across **Yucai / Yanshan / Wangcheng** Dr.COM gateways (with an optional custom gateway override); dual-path connectivity checks filter out single-host blips and sign back in after sleep/wake, Wi-Fi switches, or session timeouts.
+- 📊 **Instant Traffic Cache & Device Sign-Out**: Syncs with GXNU Self-Service to toggle **Carrier throughput / Campus quota** with 0ms cold-start incremental caching, inspect recent session history, deduplicate dual-BRAS sessions, and **sign out (`注销`) occupying devices** in one click.
+- 🖥️ **Lab Shared Server Management (`Server`)**: Auto-discovers campus/LAN Ubuntu servers from `~/.ssh/config` for agentless SSH campus probing, per-server account selection, live online account/carrier badges, ownership-verified sign-out (preventing accidental disconnection of labmates), and per-server monthly traffic tracking.
+- ⚡ **Instant Left-click Tray Flyout**: Single-click the tray icon for a minimalist native flyout to switch accounts, inspect traffic, identify online lab servers, sign out devices, and check stability without opening the main window.
 - 👥 **Dual-Exit Setup, Multi-Account Switch & VPN Guard**: Pair Carrier + Campus (`校园网`) exits in one click, add extra exits for the same student ID without retyping credentials, and auto-sync password updates across peer exits; warns to close VPN/proxy software before switching to the Campus exit.
-- 📈 **Uptime Timeline**: Tracks `1h / 7h / 24h` connection stability in a capsule strip with hover details for outages.
-- ⬆️ **In-Place Self-Update**: Periodically checks GitHub Releases, verifies SHA-256 checksums, and replaces the `.exe` in place while preserving all credentials and startup settings.
-- 🛡️ **Proxy-Friendly & Ultra-Light**: Pierces Clash / Mihomo TUN adapters for portal probes, encrypts passwords in Windows Credential Manager, idles at **~3 MB** in the system tray, uses only **~41 MB** private memory when the dashboard is open (via zero-copy memory-mapped system fonts), and frees all UI/GPU memory when closed.
+- ⬆️ **Smooth Daemon Takeover & In-Place Self-Update**: Launching a newer portable `.exe` cleanly hands off from an older running background daemon and updates the startup path; in-app self-update verifies SHA-256 checksums and syncs versioned filenames automatically.
+- 🛡️ **Proxy-Friendly, Salted Privacy & Ultra-Light**: Pierces Clash / Mihomo TUN adapters for portal probes, encrypts passwords in Windows Credential Manager, salts local traffic & billing caches per machine, idles at **~3 MB** in the system tray, uses **~41 MB** private memory when the dashboard is open (via zero-copy memory-mapped system fonts), and frees all UI/GPU memory when closed.
 
 ---
 
@@ -63,7 +66,7 @@
 3. **Everyday Use**:
    - **Close the main window (`×`)** anytime to keep monitoring silently in the tray with minimal RAM;
    - **Left-click** the tray icon for the quick flyout, **double-click** for the main window, or **right-click** for the context menu;
-   - Auto-start at sign-in is enabled by default during first-time setup and can be toggled anytime under **设置 → 监控与自启** (Yucai / Yanshan / Wangcheng gateways are detected automatically with zero setup).
+   - Auto-start at sign-in is enabled by default during first-time setup and can be toggled under **设置 → 监控与自启**; lab server users can click **Server** in the titlebar to import and manage shared Ubuntu servers.
 
 ### Tray 5-State Indicators
 
@@ -77,12 +80,14 @@
 
 - **Do I need to reconfigure anything when moving between Yucai, Yanshan, and Wangcheng campuses?**  
   No. Multi-campus gateway discovery runs automatically — racing campus gateways and sniffing captive-portal redirects with strict GXNU subnet & protocol verification (never leaking credentials on public Wi-Fi or home routers). For special lab subnets, a collapsible **Custom (`自定义`)** override is available under **设置 → 监控与自启 → 认证网关**.
+- **How does Lab Shared Server (`Server`) management work, and is it safe on multi-user servers?**  
+  No agent or daemon needs to be installed on the server (only standard `python3` and SSH access). Click **Server** in the titlebar to import hosts from `~/.ssh/config` or add a campus IP, then pick any saved campus account per server; if a labmate's account is already signed in, it is labeled without re-authenticating, and sign-out verifies student-ID ownership first so you never kick a labmate's running job by mistake.
 - **Why are there both "Carrier" (`运营商`) and "Campus" (`校园网`) traffic views?**  
-  Carrier broadband exits (Telecom / Unicom / Mobile / Broadnet) are unmetered, whereas the self-service package quota only applies to the Campus (`校园网`) exit. The app defaults to your active exit and lets you toggle anytime.
+  Carrier broadband exits (Telecom / Unicom / Mobile / Broadnet) are unmetered, whereas the self-service package quota only applies to the Campus (`校园网`) exit. The app defaults to your active exit and lets you toggle anytime (and swap the left Home card between **Account Traffic** and **Lab Servers** in one click).
 - **Does it conflict with Clash / Mihomo (TUN mode)?**  
   Not on Carrier exits — probes, portal logins, and self-service queries bypass system proxies and pierce virtual TUN adapters. When using the **Campus (`校园网`)** exit, please close VPN/proxy tools first as prompted to avoid campus anti-proxy account suspension.
 - **Where is my data stored, and how do I upgrade or uninstall?**  
-  Passwords are encrypted in Windows Credential Manager; config and logs live in `%LOCALAPPDATA%\GXNUCampusLogin\`. **To upgrade**, click the new-version badge in the titlebar (or **设置 → 监控与自启 → 检查更新**) for 1-click in-place self-update. **To uninstall**, disable auto-start, quit from the tray, and delete the `.exe` and data folder.
+  Passwords are encrypted in Windows Credential Manager; config, logs, and salted caches live in `%LOCALAPPDATA%\GXNUCampusLogin\`. **To upgrade**, click the new-version badge in the titlebar (or **设置 → 监控与自启 → 检查更新**) for 1-click in-place self-update. **To uninstall**, disable auto-start, quit from the tray, and delete the `.exe` and data folder.
 
 ---
 
