@@ -27,10 +27,12 @@ pub enum Icon {
     Check,
     Minimize,
     Close,
+    ChevronLeft,
     ChevronRight,
     Bell,
     PanelLeft,
     Activity,
+    BarChart,
     Info,
     Settings,
     ArrowLeft,
@@ -45,6 +47,7 @@ pub enum Icon {
     Plus,
     Trash,
     Download,
+    Calendar,
 }
 
 /// 在给定矩形内按比例居中绘制矢量图标。
@@ -296,6 +299,10 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([pt(-0.46, -0.46), pt(0.46, 0.46)], st);
             painter.line_segment([pt(0.46, -0.46), pt(-0.46, 0.46)], st);
         }
+        Icon::ChevronLeft => {
+            painter.line_segment([pt(0.22, -0.44), pt(-0.26, 0.0)], st);
+            painter.line_segment([pt(-0.26, 0.0), pt(0.22, 0.44)], st);
+        }
         Icon::ChevronRight => {
             painter.line_segment([pt(-0.22, -0.44), pt(0.26, 0.0)], st);
             painter.line_segment([pt(0.26, 0.0), pt(-0.22, 0.44)], st);
@@ -343,6 +350,24 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
                 pt(0.78, 0.04),
             ];
             painter.add(egui::Shape::line(pts, st));
+        }
+        Icon::BarChart => {
+            // 三根递增圆角柱 + 底部轻基线（15px 侧栏与标题栏内清晰锐利）
+            painter.line_segment([pt(-0.72, 0.68), pt(0.72, 0.68)], st);
+            let bw = (s * 0.165).max(1.8);
+            let r = egui::CornerRadius::same(1);
+            for (nx, top_ny) in [
+                (-0.44_f32, 0.12_f32),
+                (0.0_f32, -0.26_f32),
+                (0.44_f32, -0.62_f32),
+            ] {
+                let cx = c.x + nx * s * 0.5;
+                let bar = Rect::from_min_max(
+                    Pos2::new(cx - bw * 0.5, c.y + top_ny * s * 0.5),
+                    Pos2::new(cx + bw * 0.5, c.y + 0.66 * s * 0.5),
+                );
+                painter.rect_filled(bar, r, color);
+            }
         }
         Icon::Info => {
             painter.circle_stroke(c, s * 0.42, st);
@@ -485,6 +510,28 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
                 pt(0.62, 0.24),
             ];
             painter.add(egui::Shape::line(tray, st));
+        }
+        Icon::Calendar => {
+            // 圆角日历外框 + 顶部双挂环 + 分隔横线 + 内部日期网格点
+            let body = Rect::from_min_max(pt(-0.66, -0.48), pt(0.66, 0.70));
+            painter.rect_stroke(
+                body,
+                egui::CornerRadius::same(2),
+                st,
+                egui::StrokeKind::Middle,
+            );
+            painter.line_segment([pt(-0.34, -0.74), pt(-0.34, -0.34)], st);
+            painter.line_segment([pt(0.34, -0.74), pt(0.34, -0.34)], st);
+            painter.line_segment([pt(-0.66, -0.10), pt(0.66, -0.10)], st);
+            let dot_r = (stroke_w * 0.68).max(0.85);
+            for pos in [
+                pt(-0.28, 0.18),
+                pt(0.28, 0.18),
+                pt(-0.28, 0.44),
+                pt(0.28, 0.44),
+            ] {
+                painter.circle_filled(pos, dot_r, color);
+            }
         }
     }
 }

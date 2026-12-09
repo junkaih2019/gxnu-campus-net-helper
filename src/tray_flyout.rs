@@ -3942,6 +3942,7 @@ mod tests {
                 fetched_at_unix: now - 30,
                 cached_at_unix: None,
             }),
+            ..Default::default()
         }
     }
 

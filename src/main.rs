@@ -30,6 +30,7 @@ mod single_instance;
 mod ssh_config;
 mod startup;
 mod traffic;
+mod traffic_history;
 mod tray;
 mod tray_flyout;
 mod tray_menu;
@@ -42,7 +43,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use chrono::Local;
+use chrono::{Local, Timelike};
 use eframe::egui;
 
 const VERSION: &str = updater::CURRENT_VERSION;
@@ -271,13 +272,14 @@ fn main() -> ExitCode {
     }
     startup::ensure_app_id(notify::AUMID);
     logging::info(&format!(
-        "[CONFIG] 学号={}；运营商={}；校区={}；检测间隔={}s；复核={}次；离线复检={}s；开机自启={}",
+        "[CONFIG] 学号={}；运营商={}；校区={}；检测间隔={}s；复核={}次；离线复检={}s；防休眠={}；开机自启={}",
         mask_id(&settings.student_id),
         settings.carrier,
         settings.campus_zone.short_label(),
         settings.check_interval,
         settings.confirm_failures,
         settings.offline_interval,
+        if settings.prevent_sleep { "开" } else { "关" },
         if settings.auto_boot { "开" } else { "关" }
     ));
 
@@ -315,6 +317,7 @@ fn run_daemon(
     took_over_from: Option<String>,
 ) -> ExitCode {
     tray_menu::enable_dpi_awareness();
+    network_events::disable_process_power_throttling();
     let main_tid = current_thread_id();
     let mut tray = match tray::TrayUi::new() {
         Ok(tray) => tray,
@@ -664,12 +667,14 @@ fn run_daemon(
                     let counters = traffic::read_physical_nic_counters();
                     let online = online_flag.load(Ordering::Acquire);
                     let account_key = acct.lock().unwrap().clone();
-                    let today = Local::now().date_naive();
-                    let (changed, summary) =
-                        tracker
-                            .lock()
-                            .unwrap()
-                            .tick(online, &account_key, today, &counters);
+                    let now_dt = Local::now();
+                    let (changed, summary) = tracker.lock().unwrap().tick_at(
+                        online,
+                        &account_key,
+                        now_dt.date_naive(),
+                        now_dt.hour(),
+                        &counters,
+                    );
                     if let Ok(mut g) = shared_traffic.lock() {
                         *g = summary.clone();
                     }
@@ -1148,6 +1153,26 @@ impl DaemonCommands {
                 } else {
                     self_service::FetchTrigger::UiOpen
                 });
+            }
+            SyncTrafficHistory {
+                months,
+                force,
+                account_id,
+            } => {
+                let cfg = self.store.load();
+                let (acct_id, student_id) = if account_id.trim().is_empty() {
+                    let id = cfg
+                        .active_account()
+                        .map(|a| a.id.clone())
+                        .unwrap_or_else(|| cfg.active_account_id.clone());
+                    (id, cfg.student_id.clone())
+                } else if let Some(acc) = cfg.find_account(&account_id) {
+                    (acc.id.clone(), acc.student_id.clone())
+                } else {
+                    return Err("未找到指定的校园网账号配置".into());
+                };
+                self.self_service
+                    .request_history_sync(acct_id, student_id, months, force);
             }
             KickDevice { ip, is_local } => {
                 self.kick_device(ip, is_local)?;

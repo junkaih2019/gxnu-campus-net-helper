@@ -11,20 +11,20 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate, Timelike};
 use serde::{Deserialize, Serialize};
 
 use crate::logging;
-use crate::models::{DailyTraffic, TrafficSummary};
+use crate::models::{DailyTraffic, LocalNicDay, TrafficSummary};
 
 const TRAFFIC_FILE: &str = "traffic.json";
 const RETENTION_DAYS: i64 = 90;
-const FLUSH_INTERVAL: Duration = Duration::from_secs(30);
+const FLUSH_INTERVAL: Duration = Duration::from_secs(15);
 const DEFAULT_ACCOUNT_KEY: &str = "_default";
 const HASHED_KEY_PREFIX: &str = "fp1:";
 const TRAFFIC_FP_DOMAIN: &str = "gxnu-traffic-fp-v1";
 
-/// 磁盘持久化结构：按脱敏账号指纹键分桶，内部按 `YYYY-MM-DD` 存 `(rx_bytes, tx_bytes)`。
+/// 磁盘持久化结构：按脱敏账号指纹键分桶，内部按 `YYYY-MM-DD` 存 `(rx_bytes, tx_bytes)` 及可选 24 小时分时桶。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct TrafficDisk {
     #[serde(default)]
@@ -35,6 +35,8 @@ struct TrafficDisk {
 struct DayCounters {
     rx: u64,
     tx: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    h: Option<[[u64; 2]; 24]>,
 }
 
 fn is_hashed_or_default_key(key: &str) -> bool {
@@ -82,6 +84,13 @@ fn migrate_plaintext_keys(disk: &mut TrafficDisk) -> bool {
             let entry = target.entry(date).or_default();
             entry.rx = entry.rx.saturating_add(counters.rx);
             entry.tx = entry.tx.saturating_add(counters.tx);
+            if let Some(src_h) = counters.h {
+                let dst_h = entry.h.get_or_insert([[0u64; 2]; 24]);
+                for i in 0..24 {
+                    dst_h[i][0] = dst_h[i][0].saturating_add(src_h[i][0]);
+                    dst_h[i][1] = dst_h[i][1].saturating_add(src_h[i][1]);
+                }
+            }
         }
     }
     true
@@ -236,6 +245,24 @@ impl TrafficTracker {
         build_summary(&disk, &key, Local::now().date_naive())
     }
 
+    /// 供设置中心「总流量统计」只读加载近 90 天本机网卡按日及 24 小时分时记录。
+    pub fn read_local_history(app_dir: &Path, account_key: &str) -> Vec<LocalNicDay> {
+        let mut disk = read_disk(&app_dir.join(TRAFFIC_FILE)).unwrap_or_default();
+        let _ = migrate_plaintext_keys(&mut disk);
+        let key = account_key_of(account_key);
+        let Some(days) = disk.accounts.get(&key) else {
+            return Vec::new();
+        };
+        days.iter()
+            .map(|(date, c)| LocalNicDay {
+                date: date.clone(),
+                rx_bytes: c.rx,
+                tx_bytes: c.tx,
+                hourly: c.h,
+            })
+            .collect()
+    }
+
     pub fn summary(&self, account_key: &str, today: NaiveDate) -> TrafficSummary {
         let key = account_key_of(account_key);
         build_summary(&self.disk, &key, today)
@@ -247,6 +274,18 @@ impl TrafficTracker {
         online: bool,
         account_key: &str,
         today: NaiveDate,
+        sample: &HashMap<u64, (u64, u64)>,
+    ) -> (bool, TrafficSummary) {
+        self.tick_at(online, account_key, today, Local::now().hour(), sample)
+    }
+
+    /// 按显式指定的本地日期与小时桶（`0..24`）累加本次物理网卡增量。
+    pub fn tick_at(
+        &mut self,
+        online: bool,
+        account_key: &str,
+        today: NaiveDate,
+        hour: u32,
         sample: &HashMap<u64, (u64, u64)>,
     ) -> (bool, TrafficSummary) {
         let key = account_key_of(account_key);
@@ -284,6 +323,10 @@ impl TrafficTracker {
             let day = bucket.entry(date_key).or_default();
             day.rx = day.rx.saturating_add(delta_rx);
             day.tx = day.tx.saturating_add(delta_tx);
+            let h_arr = day.h.get_or_insert([[0u64; 2]; 24]);
+            let slot = &mut h_arr[(hour.min(23)) as usize];
+            slot[0] = slot[0].saturating_add(delta_rx);
+            slot[1] = slot[1].saturating_add(delta_tx);
             self.dirty = true;
             if self.last_flush.elapsed() >= FLUSH_INTERVAL {
                 self.flush_for(today);
@@ -568,5 +611,28 @@ mod tests {
         // 3. 再次重启幂等加载，不会二次哈希
         let tracker2 = TrafficTracker::new(dir.path());
         assert_eq!(tracker2.summary(&key_self, today).today_rx_bytes, 1500);
+    }
+
+    #[test]
+    fn tick_at_records_distinct_hourly_buckets_and_roundtrips_to_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        let mut tracker = TrafficTracker::new(dir.path());
+        // 建立基线
+        let _ = tracker.tick_at(true, "2024010615", day, 9, &sample(&[(1, 1000, 500)]));
+        // 09:00 产生 4000 RX / 1000 TX
+        let _ = tracker.tick_at(true, "2024010615", day, 9, &sample(&[(1, 5000, 1500)]));
+        // 15:00 产生 9000 RX / 2000 TX
+        let _ = tracker.tick_at(true, "2024010615", day, 15, &sample(&[(1, 14000, 3500)]));
+        tracker.flush_for(day);
+
+        let hist = TrafficTracker::read_local_history(dir.path(), "2024010615");
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].rx_bytes, 13000);
+        assert_eq!(hist[0].tx_bytes, 3000);
+        let h = hist[0].hourly.unwrap();
+        assert_eq!(h[9], [4000, 1000]);
+        assert_eq!(h[15], [9000, 2000]);
+        assert_eq!(h[10], [0, 0]);
     }
 }

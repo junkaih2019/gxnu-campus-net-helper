@@ -1,7 +1,7 @@
 //! 主窗口双视图架构（极简薄顶栏 + 主页 / 成熟版 Windows 11 Fluent 设置中心）：
 //! - 顶部：36px 无边框自定义标题栏（主页右侧提供「设置」入口，设置页左上角提供「← 返回主页」）
-//! - 主页：状态主条 → 账号流量（单圆环可切换运营商/校园网）+ 在线设备双卡 → 纤薄连接稳定性时间轴 → 通栏运行日志
-//! - 设置页：左侧分组目录（账号管理 / 监控与自启 / 外观与显示 / 通知与数据）+ 右侧分组卡片 + 底部常驻保存栏
+//! - 主页：状态主条 → 实验室服务器 / 账号流量 + 在线设备双卡 → 纤薄连接稳定性时间轴 → 通栏运行日志
+//! - 设置页：左侧分组目录（校园网账号 / 服务器管理 / 外观与显示 / 监控与自启 / 通知与数据 ∣ 总流量统计）+ 右侧分组卡片 + 按需底部保存栏
 
 mod charts;
 mod icons;
@@ -9,6 +9,7 @@ mod logs;
 mod markdown;
 mod settings;
 mod theme;
+mod traffic_stats;
 mod vps;
 mod widgets;
 
@@ -36,7 +37,7 @@ use crate::lab_vps::{VpsLogoutBlockReason, VpsOpFeedback};
 use crate::metrics_store::{SampleHistory, TelemetryPoint, TimeRange};
 use crate::models::{
     LabVpsStatus, MonitorSnapshot, MonitorState, SelfServiceState, Settings, TrafficSummary,
-    UpdateState, UpdateStatus, VpsAuthMode, VpsNetState,
+    UpdateState, UpdateStatus, VpsAuthMode,
 };
 use crate::ssh_config::{self, DiscoveredSshHost};
 use crate::startup;
@@ -60,7 +61,6 @@ const TITLEBAR_HEIGHT: f32 = 36.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppView {
     Home,
-    LabVps,
     Settings,
 }
 
@@ -271,6 +271,7 @@ pub struct GuardApp {
     /// 上一帧实际绘制的页面，用于检测页面切换并清理旧页面浮层。
     last_drawn_view: AppView,
     form: settings_page::SettingsForm,
+    traffic_stats: traffic_stats::TrafficStatsState,
     vps_form: vps::LabVpsForm,
     vps_statuses: HashMap<String, LabVpsStatus>,
     vps_creds: HashMap<String, bool>,
@@ -369,7 +370,9 @@ impl GuardApp {
         let env_tab = std::env::var("GXNU_SETTINGS_TAB").ok();
         if let Some(tab) = env_tab.as_deref() {
             form.tab = match tab {
+                "server" | "vps" => settings_page::SettingsTab::Server,
                 "monitor" => settings_page::SettingsTab::Monitor,
+                "traffic" => settings_page::SettingsTab::Traffic,
                 "display" => settings_page::SettingsTab::Display,
                 "notify" => settings_page::SettingsTab::Notify,
                 _ => settings_page::SettingsTab::Account,
@@ -395,7 +398,8 @@ impl GuardApp {
         let view = if env_force_home {
             AppView::Home
         } else if env_open_vps {
-            AppView::LabVps
+            form.tab = settings_page::SettingsTab::Server;
+            AppView::Settings
         } else if needs_setup || env_open_settings {
             if needs_setup {
                 form.tab = settings_page::SettingsTab::Account;
@@ -438,6 +442,7 @@ impl GuardApp {
             view,
             last_drawn_view: view,
             form,
+            traffic_stats: traffic_stats::TrafficStatsState::default(),
             vps_form: vps::LabVpsForm::default(),
             vps_statuses: HashMap::new(),
             vps_creds,
@@ -925,6 +930,7 @@ impl GuardApp {
         self.home_vps_login_picker = None;
         self.vps_form.account_picker = None;
         self.vps_form.pending_delete = None;
+        self.traffic_stats.close_popovers();
         self.account_menu_open = false;
         self.recent_sessions_open = false;
     }
@@ -1195,10 +1201,25 @@ impl GuardApp {
         if dismiss {
             self.home_ssh_prompt_dismissed = true;
         } else if open_vps {
-            self.view = AppView::LabVps;
+            self.open_server_settings();
         } else if import_now {
             self.import_discovered_ssh_hosts(&pending);
-            self.view = AppView::LabVps;
+            self.open_server_settings();
+        }
+    }
+
+    fn open_server_settings(&mut self) {
+        self.account_menu_open = false;
+        self.vps_form.discovery_override = None;
+        self.view = AppView::Settings;
+        self.form.tab = settings_page::SettingsTab::Server;
+        self.ensure_initial_vps_probe();
+    }
+
+    fn ensure_initial_vps_probe(&mut self) {
+        if !self.vps_initial_probed && !self.settings.lab_vps_list.is_empty() {
+            self.vps_initial_probed = true;
+            self.request(UiToDaemon::ProbeAllVps { silent: true }, None);
         }
     }
 
@@ -2060,7 +2081,7 @@ impl GuardApp {
         } else {
             0.0
         };
-        let controls_w = if has_upd { 378.0 } else { 258.0 };
+        let controls_w = if has_upd { 304.0 } else { 184.0 };
         let drag_rect = Rect::from_min_max(
             Pos2::new(bar_rect.left() + left_skip, bar_rect.top()),
             Pos2::new(
@@ -2093,12 +2114,7 @@ impl GuardApp {
                     self.view = AppView::Home;
                 }
                 ui.add_space(4.0);
-                let view_title = match self.view {
-                    AppView::LabVps => "实验室服务器",
-                    AppView::Settings => "设置中心",
-                    AppView::Home => "",
-                };
-                ui.label(body_text(view_title, 11.5, p.text_muted));
+                ui.label(body_text("设置中心", 11.5, p.text_muted));
             } else {
                 let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
                 ui.painter().image(
@@ -2207,65 +2223,13 @@ impl GuardApp {
                 {
                     self.account_menu_open = false;
                     if in_settings {
+                        self.vps_form.discovery_override = None;
                         self.view = AppView::Home;
                     } else {
                         if let Some(dirty_tab) = self.form.first_dirty_tab(&self.settings) {
                             self.form.tab = dirty_tab;
                         }
                         self.view = AppView::Settings;
-                    }
-                }
-
-                ui.add_space(4.0);
-                let in_vps = self.view == AppView::LabVps;
-                let any_vps_online = self.settings.lab_vps_list.iter().any(|v| {
-                    self.vps_statuses
-                        .get(&v.id)
-                        .is_some_and(|st| st.state == VpsNetState::Online)
-                });
-                let pending_ssh_cnt = if self.settings.lab_vps_list.is_empty()
-                    && self.vps_form.discovery_override != Some(false)
-                {
-                    self.pending_ssh_imports()
-                        .iter()
-                        .filter(|h| h.is_campus_or_lan)
-                        .count()
-                } else {
-                    0
-                };
-                let vps_dot = if any_vps_online {
-                    Some(p.ok)
-                } else if pending_ssh_cnt > 0 {
-                    Some(p.accent)
-                } else {
-                    None
-                };
-                let vps_tip = if in_vps {
-                    "返回主页".to_string()
-                } else if pending_ssh_cnt > 0 {
-                    format!("检测到本机 ~/.ssh/config 中有 {pending_ssh_cnt} 台服务器可一键加入")
-                } else if self.settings.lab_vps_list.is_empty() {
-                    "登记并一键登录实验室共享服务器校园网".to_string()
-                } else {
-                    format!(
-                        "实验室共享服务器（已登记 {} 台）",
-                        self.settings.lab_vps_list.len()
-                    )
-                };
-                if draw_titlebar_chip_btn(ui, p, Icon::Server, "Server", in_vps, vps_dot)
-                    .on_hover_text(vps_tip)
-                    .clicked()
-                {
-                    self.account_menu_open = false;
-                    if in_vps {
-                        self.vps_form.discovery_override = None;
-                        self.view = AppView::Home;
-                    } else {
-                        self.view = AppView::LabVps;
-                        if !self.vps_initial_probed && !self.settings.lab_vps_list.is_empty() {
-                            self.vps_initial_probed = true;
-                            self.request(UiToDaemon::ProbeAllVps { silent: true }, None);
-                        }
                     }
                 }
 
@@ -3983,6 +3947,7 @@ impl eframe::App for GuardApp {
             || self.preverify_job.is_some()
             || self.gateway_probe_job.is_some()
             || self.vps_test_job.is_some()
+            || self.self_service.history_syncing
             || vps_busy
             || self.toast.is_some()
             || matches!(
@@ -4150,14 +4115,7 @@ impl eframe::App for GuardApp {
                                 );
                             }
                             if actions.open_vps_page {
-                                self.vps_form.discovery_override = None;
-                                self.view = AppView::LabVps;
-                                if !self.vps_initial_probed
-                                    && !self.settings.lab_vps_list.is_empty()
-                                {
-                                    self.vps_initial_probed = true;
-                                    self.request(UiToDaemon::ProbeAllVps { silent: true }, None);
-                                }
+                                self.open_server_settings();
                             }
                             if actions.open_account_settings {
                                 self.view = AppView::Settings;
@@ -4229,38 +4187,67 @@ impl eframe::App for GuardApp {
                 self.draw_home_vps_login_popover(ctx, &p);
                 self.draw_recent_sessions_popover(ctx, &p);
             }
-            AppView::LabVps => {
-                let mut vps_actions = vps::LabVpsActions::default();
-                let testing_draft = self.vps_test_job.is_some();
+            AppView::Settings => {
+                if self.form.tab == settings_page::SettingsTab::Server {
+                    self.ensure_initial_vps_probe();
+                }
+                let saving = self
+                    .pending
+                    .values()
+                    .any(|p| matches!(p.command, UiToDaemon::ReloadSettings { .. }));
+                let verifying_account = self.preverify_job.is_some();
+                let probing_gateway = self.gateway_probe_job.is_some();
+                let testing_vps_draft = self.vps_test_job.is_some();
                 let unregistered_ssh = self.pending_ssh_imports();
+                let active_portal = self
+                    .latest
+                    .as_ref()
+                    .map(|s| s.metrics.active_portal.clone())
+                    .unwrap_or_default();
+                let campus_ip = self.effective_campus_ip();
+                let vps_remarks = self.cached_vps_remarks();
+                let mut actions = settings_page::SettingsActions::default();
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin {
-                        left: 12,
-                        right: 12,
-                        top: 10,
-                        bottom: 10,
-                    }))
+                    .frame(egui::Frame::new().fill(p.bg))
                     .show(ctx, |ui| {
-                        vps_actions = vps::draw_vps_view(
+                        let total_h = ui.available_height().max(320.0);
+                        let vctx = settings_page::SettingsViewContext {
                             ctx,
+                            app_dir: &self.store.app_dir,
+                            log_path: &self.log_path,
+                            account_creds: &self.account_creds,
+                            vps_statuses: &self.vps_statuses,
+                            vps_creds: &self.vps_creds,
+                            unregistered_ssh: &unregistered_ssh,
+                            testing_vps_draft,
+                            self_service: &self.self_service,
+                            local_campus_ip: &campus_ip,
+                            vps_remarks: &vps_remarks,
+                            update_state: &self.update_state,
+                            active_portal: &active_portal,
+                            needs_setup: self.needs_setup,
+                            saving,
+                            verifying_account,
+                            probing_gateway,
+                        };
+                        actions = settings_page::draw_settings_view(
                             ui,
                             &p,
+                            &mut self.form,
                             &mut self.vps_form,
+                            &mut self.traffic_stats,
                             &self.settings,
-                            &self.vps_statuses,
-                            &self.vps_creds,
-                            &self.account_creds,
-                            &self.self_service,
-                            &unregistered_ssh,
-                            testing_draft,
+                            &mut self.ui_prefs,
+                            &vctx,
+                            total_h,
                         );
                     });
 
+                let mut vps_actions = std::mem::take(&mut actions.vps);
                 if let Some((srv_name, cmd)) = vps_actions.copy_ssh_cmd {
                     ctx.copy_text(cmd.clone());
                     self.show_toast(format!("已复制「{srv_name}」SSH 命令：{cmd}"), false);
                 }
-
                 if let Some(cand) = vps_actions.import_ssh_host {
                     self.import_discovered_ssh_hosts(&[cand]);
                 } else if vps_actions.import_all_ssh_hosts {
@@ -4272,7 +4259,6 @@ impl eframe::App for GuardApp {
                 if vps_actions.rescan_ssh_config {
                     self.rescan_local_ssh_config();
                 }
-
                 if vps_actions.save_vps {
                     self.save_vps_profile();
                 }
@@ -4321,42 +4307,19 @@ impl eframe::App for GuardApp {
                 } else if vps_actions.open_account_settings {
                     self.prompt_account_password(None);
                 }
-            }
-            AppView::Settings => {
-                let saving = self
-                    .pending
-                    .values()
-                    .any(|p| matches!(p.command, UiToDaemon::ReloadSettings { .. }));
-                let verifying_account = self.preverify_job.is_some();
-                let probing_gateway = self.gateway_probe_job.is_some();
-                let active_portal = self
-                    .latest
-                    .as_ref()
-                    .map(|s| s.metrics.active_portal.clone())
-                    .unwrap_or_default();
-                let mut actions = settings_page::SettingsActions::default();
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(p.bg))
-                    .show(ctx, |ui| {
-                        let total_h = ui.available_height().max(320.0);
-                        actions = settings_page::draw_settings_view(
-                            ui,
-                            &p,
-                            &mut self.form,
-                            &self.settings,
-                            &mut self.ui_prefs,
-                            &self.store.app_dir,
-                            &self.log_path,
-                            &self.account_creds,
-                            &self.update_state,
-                            &active_portal,
-                            self.needs_setup,
-                            saving,
-                            verifying_account,
-                            probing_gateway,
-                            total_h,
-                        );
-                    });
+                if let Some((account_id, months, force)) = actions.sync_traffic_history {
+                    if force {
+                        self.show_toast("正在从校园网自助服务同步历史流量账单…", false);
+                    }
+                    self.request(
+                        UiToDaemon::SyncTrafficHistory {
+                            months,
+                            force,
+                            account_id,
+                        },
+                        None,
+                    );
+                }
                 if self.form.carrier != 0 {
                     self.campus_vpn_ack_for_draft = false;
                 }
@@ -4829,6 +4792,7 @@ mod workflow_tests {
                 view: AppView::Settings,
                 last_drawn_view: AppView::Settings,
                 form,
+                traffic_stats: traffic_stats::TrafficStatsState::default(),
                 vps_form: vps::LabVpsForm::default(),
                 vps_statuses: HashMap::new(),
                 vps_creds: HashMap::new(),

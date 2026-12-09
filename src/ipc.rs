@@ -85,6 +85,13 @@ pub enum UiToDaemon {
     RefreshSelfService {
         force: bool,
     },
+    SyncTrafficHistory {
+        months: u8,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        account_id: String,
+    },
     KickDevice {
         ip: String,
         is_local: bool,

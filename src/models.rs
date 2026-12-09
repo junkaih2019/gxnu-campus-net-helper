@@ -482,6 +482,15 @@ pub struct SelfServiceState {
     pub cooldown_until_unix: Option<i64>,
     #[serde(default)]
     pub data: Option<SelfServiceData>,
+    /// 是否正在后台回溯同步多月历史流量账单。
+    #[serde(default)]
+    pub history_syncing: bool,
+    /// 多月历史账单同步进度或最近一次提示文本。
+    #[serde(default)]
+    pub history_message: String,
+    /// 本地 `traffic_history.json` 更新代数（每次落盘递增，通知 UI 按需重读归档）。
+    #[serde(default)]
+    pub history_rev: u64,
 }
 
 /// GitHub Release 自动更新状态枚举。
@@ -596,6 +605,15 @@ impl DailyTraffic {
     pub fn total_bytes(&self) -> u64 {
         self.rx_bytes.saturating_add(self.tx_bytes)
     }
+}
+
+/// 供「总流量统计」读取的本机物理网卡单日及可选 24 小时分时上下行记录。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalNicDay {
+    pub date: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub hourly: Option<[[u64; 2]; 24]>,
 }
 
 /// 守护进程推送给界面的本机流量摘要。
@@ -1253,6 +1271,10 @@ impl CampusZone {
     }
 }
 
+fn default_prevent_sleep() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -1272,6 +1294,9 @@ pub struct Settings {
     pub confirm_failures: i64,
     pub auto_start_monitoring: bool,
     pub auto_boot: bool,
+    /// 监控开启时默认阻止系统进入自动睡眠及 Win11 后台冻结（不区分交直流电源，屏幕仍正常熄灭；暂停监控时自动释放）。
+    #[serde(default = "default_prevent_sleep")]
+    pub prevent_sleep: bool,
     pub notify_toast: bool,
     pub notify_wechat: bool,
     pub notify_quiet_minutes: i64,
@@ -1307,6 +1332,7 @@ impl Default for Settings {
             confirm_failures: 2,
             auto_start_monitoring: false,
             auto_boot: false,
+            prevent_sleep: true,
             notify_toast: true,
             notify_wechat: false,
             notify_quiet_minutes: 3,
@@ -1416,6 +1442,7 @@ impl Settings {
             confirm_failures: self.confirm_failures.clamp(1, 5),
             auto_start_monitoring: self.auto_start_monitoring,
             auto_boot: self.auto_boot,
+            prevent_sleep: self.prevent_sleep,
             notify_toast: self.notify_toast,
             notify_wechat: self.notify_wechat,
             notify_quiet_minutes: self.notify_quiet_minutes.clamp(1, 60),
@@ -1925,5 +1952,17 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(s5.online_account_carrier_tag(), "备用号 · 校园网");
+    }
+
+    #[test]
+    fn prevent_sleep_defaults_to_true_for_legacy_configs_and_preserves_explicit_false() {
+        let legacy: Settings = serde_json::from_str(r#"{"student_id":"20240001"}"#).unwrap();
+        assert!(legacy.prevent_sleep);
+        assert!(legacy.normalized().prevent_sleep);
+
+        let disabled: Settings =
+            serde_json::from_str(r#"{"student_id":"20240001","prevent_sleep":false}"#).unwrap();
+        assert!(!disabled.prevent_sleep);
+        assert!(!disabled.normalized().prevent_sleep);
     }
 }

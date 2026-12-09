@@ -22,6 +22,9 @@ mod models;
 #[allow(dead_code)]
 #[path = "../src/self_service.rs"]
 mod self_service;
+#[allow(dead_code)]
+#[path = "../src/traffic_history.rs"]
+mod traffic_history;
 
 use std::process::ExitCode;
 

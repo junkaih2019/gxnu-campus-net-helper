@@ -1,5 +1,5 @@
 //! Windows 11 Fluent 风格设置中心：
-//! - 左侧分组目录（账号管理 / 监控与自启 / 外观与显示 / 通知与数据）+ 左下角极简版本号轻水印
+//! - 左侧分组目录（校园网账号 / 服务器管理 / 外观与显示 / 监控与自启 / 通知与数据 ∣ 总流量统计）+ 左下角极简版本号轻水印
 //! - 右侧带标题与说明的分组卡片
 //! - 按需浮现的底部胶囊保存栏（仅在有未保存修改时出现，避免误触与常态视觉干扰）
 
@@ -8,12 +8,17 @@ use std::path::Path;
 
 use eframe::egui::{self, CornerRadius, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
-use crate::models::{AccountProfile, CampusZone, Settings, UpdateState, UpdateStatus};
+use crate::models::{
+    AccountProfile, CampusZone, LabVpsStatus, SelfServiceState, Settings, UpdateState, UpdateStatus,
+};
+use crate::ssh_config::DiscoveredSshHost;
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{
     body_text, bold_text, carrier_label, clamp_ui_zoom, with_alpha, Palette, ThemeMode, UiPrefs,
     RADIUS_MD, RADIUS_SM,
 };
+use crate::ui::traffic_stats::{self, TrafficStatsState};
+use crate::ui::vps::{self, LabVpsActions, LabVpsForm};
 use crate::ui::widgets::{
     badge, icon_button, nav_rail_item, primary_button, save_button, secondary_button,
     segmented_control, stepper_field, toggle_switch,
@@ -22,26 +27,32 @@ use crate::ui::widgets::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Account,
-    Monitor,
+    Server,
     Display,
+    Monitor,
     Notify,
+    Traffic,
 }
 
 impl SettingsTab {
     pub fn index(self) -> usize {
         match self {
             Self::Account => 0,
-            Self::Monitor => 1,
+            Self::Server => 1,
             Self::Display => 2,
-            Self::Notify => 3,
+            Self::Monitor => 3,
+            Self::Notify => 4,
+            Self::Traffic => 5,
         }
     }
 
     pub fn from_index(idx: usize) -> Self {
         match idx {
-            1 => Self::Monitor,
+            1 => Self::Server,
             2 => Self::Display,
-            3 => Self::Notify,
+            3 => Self::Monitor,
+            4 => Self::Notify,
+            5 => Self::Traffic,
             _ => Self::Account,
         }
     }
@@ -82,6 +93,7 @@ pub struct SettingsForm {
     pub confirm_failures: i64,
     pub auto_start_monitoring: bool,
     pub auto_boot: bool,
+    pub prevent_sleep: bool,
     pub auto_check_updates: bool,
     pub notify_toast: bool,
     pub notify_wechat: bool,
@@ -140,6 +152,7 @@ impl SettingsForm {
             } else {
                 settings.auto_boot
             },
+            prevent_sleep: settings.prevent_sleep,
             auto_check_updates: settings.auto_check_updates,
             notify_toast: settings.notify_toast,
             notify_wechat: settings.notify_wechat,
@@ -229,6 +242,7 @@ impl SettingsForm {
             confirm_failures: self.confirm_failures,
             auto_start_monitoring: self.auto_start_monitoring,
             auto_boot: self.auto_boot,
+            prevent_sleep: self.prevent_sleep,
             auto_check_updates: self.auto_check_updates,
             notify_toast: self.notify_toast,
             notify_wechat: self.notify_wechat,
@@ -269,6 +283,7 @@ impl SettingsForm {
             || current.offline_interval != saved.offline_interval
             || current.confirm_failures != saved.confirm_failures
             || autostart_dirty
+            || current.prevent_sleep != saved.prevent_sleep
             || current.auto_check_updates != saved.auto_check_updates
     }
 
@@ -286,7 +301,7 @@ impl SettingsForm {
         match tab {
             SettingsTab::Account => self.is_account_draft_dirty(saved),
             SettingsTab::Monitor => self.is_monitor_dirty(saved),
-            SettingsTab::Display => false,
+            SettingsTab::Server | SettingsTab::Traffic | SettingsTab::Display => false,
             SettingsTab::Notify => self.is_notify_dirty(saved),
         }
     }
@@ -353,6 +368,28 @@ pub struct SettingsActions {
     pub check_update: bool,
     pub open_update_modal: bool,
     pub probe_gateway: bool,
+    pub sync_traffic_history: Option<(String, u8, bool)>,
+    pub vps: LabVpsActions,
+}
+
+pub struct SettingsViewContext<'a> {
+    pub ctx: &'a egui::Context,
+    pub app_dir: &'a Path,
+    pub log_path: &'a Path,
+    pub account_creds: &'a HashMap<String, bool>,
+    pub vps_statuses: &'a HashMap<String, LabVpsStatus>,
+    pub vps_creds: &'a HashMap<String, bool>,
+    pub unregistered_ssh: &'a [DiscoveredSshHost],
+    pub testing_vps_draft: bool,
+    pub self_service: &'a SelfServiceState,
+    pub local_campus_ip: &'a str,
+    pub vps_remarks: &'a HashMap<String, String>,
+    pub update_state: &'a UpdateState,
+    pub active_portal: &'a str,
+    pub needs_setup: bool,
+    pub saving: bool,
+    pub verifying_account: bool,
+    pub probing_gateway: bool,
 }
 
 /// 成熟版 Windows 11 Fluent 设置中心视图（左侧分组导航 + 右侧分组卡片 + 底部常驻保存栏）。
@@ -361,22 +398,25 @@ pub fn draw_settings_view(
     ui: &mut egui::Ui,
     p: &Palette,
     form: &mut SettingsForm,
+    vps_form: &mut LabVpsForm,
+    traffic_stats: &mut TrafficStatsState,
     saved: &Settings,
     ui_prefs: &mut UiPrefs,
-    app_dir: &Path,
-    log_path: &Path,
-    account_creds: &HashMap<String, bool>,
-    update_state: &UpdateState,
-    active_portal: &str,
-    needs_setup: bool,
-    saving: bool,
-    verifying_account: bool,
-    probing_gateway: bool,
+    vctx: &SettingsViewContext<'_>,
     total_height: f32,
 ) -> SettingsActions {
+    let app_dir = vctx.app_dir;
+    let log_path = vctx.log_path;
+    let account_creds = vctx.account_creds;
+    let update_state = vctx.update_state;
+    let active_portal = vctx.active_portal;
+    let needs_setup = vctx.needs_setup;
+    let saving = vctx.saving;
+    let verifying_account = vctx.verifying_account;
+    let probing_gateway = vctx.probing_gateway;
     let mut actions = SettingsActions::default();
     let total_w = ui.available_width();
-    let nav_w = 166.0_f32.min((total_w * 0.28).max(138.0));
+    let nav_w = 170.0_f32.min((total_w * 0.28).max(148.0));
     let content_w = (total_w - nav_w - 1.0).max(300.0);
     let monitor_dirty = form.is_monitor_dirty(saved);
     let notify_dirty = form.is_notify_dirty(saved);
@@ -425,7 +465,7 @@ pub fn draw_settings_view(
                                     p,
                                     form.tab == SettingsTab::Account,
                                     Icon::User,
-                                    "账号管理",
+                                    "校园网账号",
                                     draft_dirty,
                                 ) {
                                     form.tab = SettingsTab::Account;
@@ -433,12 +473,12 @@ pub fn draw_settings_view(
                                 if nav_rail_item(
                                     ui,
                                     p,
-                                    form.tab == SettingsTab::Monitor,
-                                    Icon::Sliders,
-                                    "监控与自启",
-                                    monitor_dirty,
+                                    form.tab == SettingsTab::Server,
+                                    Icon::Server,
+                                    "服务器管理",
+                                    false,
                                 ) {
-                                    form.tab = SettingsTab::Monitor;
+                                    form.tab = SettingsTab::Server;
                                 }
                                 if nav_rail_item(
                                     ui,
@@ -453,12 +493,45 @@ pub fn draw_settings_view(
                                 if nav_rail_item(
                                     ui,
                                     p,
+                                    form.tab == SettingsTab::Monitor,
+                                    Icon::Sliders,
+                                    "监控与自启",
+                                    monitor_dirty,
+                                ) {
+                                    form.tab = SettingsTab::Monitor;
+                                }
+                                if nav_rail_item(
+                                    ui,
+                                    p,
                                     form.tab == SettingsTab::Notify,
                                     Icon::Bell,
                                     "通知与数据",
                                     notify_dirty,
                                 ) {
                                     form.tab = SettingsTab::Notify;
+                                }
+
+                                // 配置项与统计看板之间的等距轻量分割线（上下留白严格对称 7.5px）
+                                let (sep_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(inner_w, 7.0), Sense::hover());
+                                let sep_y = sep_rect.top() + 2.5;
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(sep_rect.left() + 10.0, sep_y),
+                                        Pos2::new(sep_rect.right() - 10.0, sep_y),
+                                    ],
+                                    Stroke::new(1.0_f32, p.divider),
+                                );
+
+                                if nav_rail_item(
+                                    ui,
+                                    p,
+                                    form.tab == SettingsTab::Traffic,
+                                    Icon::BarChart,
+                                    "总流量统计",
+                                    false,
+                                ) {
+                                    form.tab = SettingsTab::Traffic;
                                 }
                             });
                     },
@@ -562,6 +635,13 @@ pub fn draw_settings_view(
                             .show(ui, |ui| {
                                 ui.set_min_width(inner_w);
                                 ui.set_max_width(inner_w);
+                                if form.tab != SettingsTab::Traffic {
+                                    traffic_stats.close_popovers();
+                                }
+                                if form.tab != SettingsTab::Server {
+                                    vps_form.account_picker = None;
+                                    vps_form.pending_delete = None;
+                                }
                                 match form.tab {
                                     SettingsTab::Account => draw_account_page(
                                         ui,
@@ -572,6 +652,21 @@ pub fn draw_settings_view(
                                         verifying_account,
                                         &mut actions,
                                     ),
+                                    SettingsTab::Server => {
+                                        actions.vps = vps::draw_vps_view(
+                                            vctx.ctx,
+                                            ui,
+                                            p,
+                                            vps_form,
+                                            saved,
+                                            vctx.vps_statuses,
+                                            vctx.vps_creds,
+                                            account_creds,
+                                            vctx.self_service,
+                                            vctx.unregistered_ssh,
+                                            vctx.testing_vps_draft,
+                                        );
+                                    }
                                     SettingsTab::Monitor => draw_monitor_page(
                                         ui,
                                         p,
@@ -581,6 +676,20 @@ pub fn draw_settings_view(
                                         update_state,
                                         &mut actions,
                                     ),
+                                    SettingsTab::Traffic => {
+                                        let t_actions = traffic_stats::draw_traffic_stats_page(
+                                            ui,
+                                            p,
+                                            traffic_stats,
+                                            saved,
+                                            account_creds,
+                                            vctx.self_service,
+                                            vctx.local_campus_ip,
+                                            vctx.vps_remarks,
+                                            app_dir,
+                                        );
+                                        actions.sync_traffic_history = t_actions.sync_history;
+                                    }
                                     SettingsTab::Display => draw_display_page(
                                         ui,
                                         p,
@@ -589,8 +698,13 @@ pub fn draw_settings_view(
                                         &mut actions,
                                     ),
                                     SettingsTab::Notify => {
-                                        if draw_notify_data_page(ui, p, form, app_dir, log_path) {
+                                        let (toast, jump_traffic) =
+                                            draw_notify_data_page(ui, p, form, app_dir, log_path);
+                                        if toast {
                                             actions.test_toast = true;
+                                        }
+                                        if jump_traffic {
+                                            form.tab = SettingsTab::Traffic;
                                         }
                                     }
                                 }
@@ -693,7 +807,7 @@ fn page_header(ui: &mut egui::Ui, p: &Palette, title: &str, subtitle: &str) {
     ui.add_space(12.0);
 }
 
-fn group_card(ui: &mut egui::Ui, p: &Palette, body: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn group_card(ui: &mut egui::Ui, p: &Palette, body: impl FnOnce(&mut egui::Ui)) {
     let outer_w = ui.available_width().floor();
     // Frame 总水平边距 = inner_margin (14*2) + stroke (1*2) = 30px，精确锁死卡片外宽防止子控件撑偏右边线
     let inner_w = (outer_w - 30.0).max(180.0);
@@ -722,7 +836,7 @@ fn draw_account_page(
     page_header(
         ui,
         p,
-        "账号管理",
+        "校园网账号",
         "管理多个校园网账号与联网出口，主页顶栏与托盘浮窗可一键切换。",
     );
 
@@ -2169,7 +2283,7 @@ fn draw_monitor_page(
         ui,
         p,
         "监控与自启",
-        "管理三校区网关探测、网络巡检周期、Windows 登录自启与版本自动更新。",
+        "管理三校区网关探测、网络巡检周期、锁屏防休眠保活、Windows 登录自启与版本自动更新。",
     );
 
     group_card(ui, p, |ui| {
@@ -2239,6 +2353,16 @@ fn draw_monitor_page(
             "启动后立即开始监控",
             "程序启动完成即自动进入在线守护状态，无需手动点击开始",
             &mut form.auto_start_monitoring,
+            true,
+            None,
+        );
+        row_divider(ui, p);
+        fluent_toggle_row(
+            ui,
+            p,
+            "锁屏防休眠断网",
+            "监控运行期间阻止系统自动休眠与后台进程冻结（不限插电或电池，屏幕照常熄灭；暂停监控时自动解除）",
+            &mut form.prevent_sleep,
             true,
             None,
         );
@@ -2572,7 +2696,7 @@ fn draw_display_page(
         let server_tip = if has_servers {
             "左卡一键登录/注销实验室服务器，右卡实时查看并发名额"
         } else {
-            "尚未登记实验室服务器，可在顶栏「Server」页添加后再切换到此布局"
+            "尚未登记实验室服务器，可在左侧「服务器管理」添加后再切换到此布局"
         };
         let modes: &[(usize, &str, &str)] = &[
             (0, "服务器 + 在线设备", server_tip),
@@ -2659,8 +2783,9 @@ fn draw_notify_data_page(
     form: &mut SettingsForm,
     app_dir: &Path,
     log_path: &Path,
-) -> bool {
+) -> (bool, bool) {
     let mut test_clicked = false;
+    let mut open_traffic = false;
     page_header(
         ui,
         p,
@@ -2758,31 +2883,41 @@ fn draw_notify_data_page(
         );
         row_divider(ui, p);
         ui.allocate_ui_with_layout(
-            Vec2::new(ui.available_width(), 36.0),
+            Vec2::new(ui.available_width(), 38.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                let left_w = (ui.available_width() - 110.0).max(160.0);
+                let left_w = (ui.available_width() - 208.0).max(150.0);
                 ui.allocate_ui_with_layout(
-                    Vec2::new(left_w, 34.0),
+                    Vec2::new(left_w, 36.0),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.label(bold_text("流量与设备数据源", 12.0, p.text));
-                        ui.label(body_text(
-                            "账号流量与在线终端来自校园网自助服务（5 分钟低频缓存）；离校或未同步时自动降级展示本机网卡参考",
-                            10.5,
-                            p.text_muted,
-                        ));
+                        ui.add(
+                            egui::Label::new(body_text(
+                                "账号流量与在线终端来自校园网自助服务（5 分钟低频缓存）；离校时降级展示本机网卡参考",
+                                10.5,
+                                p.text_muted,
+                            ))
+                            .truncate(),
+                        );
                     },
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if secondary_button(ui, p, Some(Icon::BarChart), "查看统计")
+                        .on_hover_text("打开「总流量统计」按月、日、时及终端 IP 查看流量消耗图表")
+                        .clicked()
+                    {
+                        open_traffic = true;
+                    }
                     badge(ui, p.ok, p.ok_soft, p.ok_border, "自助服务直连");
                 });
             },
         );
     });
 
-    test_clicked
+    (test_clicked, open_traffic)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2982,7 +3117,15 @@ mod tests {
         let fresh = Settings::default();
         let mut fresh_form = SettingsForm::from_settings(&fresh);
         assert!(fresh_form.auto_boot && fresh_form.auto_start_monitoring);
+        assert!(fresh_form.prevent_sleep);
         assert!(!fresh_form.is_dirty(&fresh));
+        fresh_form.prevent_sleep = false;
+        assert!(fresh_form.is_monitor_dirty(&fresh));
+        assert_eq!(
+            fresh_form.first_dirty_tab(&fresh),
+            Some(SettingsTab::Monitor)
+        );
+        fresh_form.prevent_sleep = true;
         fresh_form.auto_boot = false;
         fresh_form.auto_start_monitoring = false;
         assert!(!fresh_form.is_dirty(&fresh));
@@ -3174,5 +3317,114 @@ mod tests {
         assert_eq!(form.new_account_mode, NewAccountMode::FullAccount);
         assert_eq!(form.student_id, "");
         assert!(form.also_create_campus_exit);
+    }
+
+    #[test]
+    fn server_tab_roundtrips_and_renders_inside_settings_center() {
+        fn find_y_in_shape(shape: &egui::Shape, needle: &str) -> Option<f32> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => Some(t.pos.y),
+                egui::Shape::Vec(items) => items.iter().find_map(|s| find_y_in_shape(s, needle)),
+                _ => None,
+            }
+        }
+        fn find_y(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<f32> {
+            shapes
+                .iter()
+                .find_map(|c| find_y_in_shape(&c.shape, needle))
+        }
+
+        for (i, tab) in [
+            SettingsTab::Account,
+            SettingsTab::Server,
+            SettingsTab::Display,
+            SettingsTab::Monitor,
+            SettingsTab::Notify,
+            SettingsTab::Traffic,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(tab.index(), i);
+            assert_eq!(SettingsTab::from_index(i), tab);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("app.log");
+        let saved = Settings::default();
+        let mut form = SettingsForm::from_settings(&saved);
+        form.tab = SettingsTab::Server;
+        let mut vps_form = LabVpsForm::default();
+        let mut traffic_stats = TrafficStatsState::default();
+        let mut ui_prefs = UiPrefs::default();
+        let creds = HashMap::new();
+        let vps_statuses = HashMap::new();
+        let vps_creds = HashMap::new();
+        let vps_remarks = HashMap::new();
+        let ss = SelfServiceState::default();
+        let upd = UpdateState::default();
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(crate::ui::theme::bold_family(), prop);
+        ctx.set_fonts(fonts);
+        let palette = Palette::of(ThemeMode::Dark);
+
+        for [w, h] in [[840.0_f32, 610.0], [620.0, 460.0]] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let vctx = SettingsViewContext {
+                        ctx,
+                        app_dir: dir.path(),
+                        log_path: &log_path,
+                        account_creds: &creds,
+                        vps_statuses: &vps_statuses,
+                        vps_creds: &vps_creds,
+                        unregistered_ssh: &[],
+                        testing_vps_draft: false,
+                        self_service: &ss,
+                        local_campus_ip: "",
+                        vps_remarks: &vps_remarks,
+                        update_state: &upd,
+                        active_portal: "",
+                        needs_setup: false,
+                        saving: false,
+                        verifying_account: false,
+                        probing_gateway: false,
+                    };
+                    let _ = draw_settings_view(
+                        ui,
+                        &palette,
+                        &mut form,
+                        &mut vps_form,
+                        &mut traffic_stats,
+                        &saved,
+                        &mut ui_prefs,
+                        &vctx,
+                        h - 36.0,
+                    );
+                });
+            });
+            let nav_labels = [
+                "校园网账号",
+                "服务器管理",
+                "外观与显示",
+                "监控与自启",
+                "通知与数据",
+                "总流量统计",
+            ];
+            let mut prev_y = -1.0_f32;
+            for lbl in nav_labels {
+                let y = find_y(&out.shapes, lbl).unwrap_or_else(|| panic!("应渲染侧栏项 {lbl}"));
+                assert!(y > prev_y, "{lbl} 应位于前一项下方 ({y} > {prev_y})");
+                prev_y = y;
+            }
+            assert!(find_y(&out.shapes, "实验室共享服务器").is_some());
+        }
     }
 }

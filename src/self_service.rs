@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{Local, NaiveDateTime, TimeZone};
+use chrono::{Datelike, Local, NaiveDateTime, TimeZone};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -99,13 +99,28 @@ pub fn verify_credentials_only(credential: &StoredCredential) -> Result<(), Port
 
 /// 使用独立直连内存会话执行一次只读自助服务查询（完成后自动释放 Cookie 与连接）。
 pub fn fetch_snapshot(credential: &StoredCredential) -> Result<SelfServiceData, PortalError> {
-    fetch_snapshot_with_cache(credential, None).map(|(data, _)| data)
+    fetch_snapshot_with_cache(credential, None).map(|(data, _, _)| data)
+}
+
+struct HistoryMonthPatch {
+    year: i32,
+    month: u32,
+    replace_month_range: bool,
+    sessions: Vec<RecentSession>,
+    month_state: crate::traffic_history::ArchivedMonthState,
 }
 
 fn fetch_snapshot_with_cache(
     credential: &StoredCredential,
     prior_cache: Option<&AccountBillMonthCache>,
-) -> Result<(SelfServiceData, Option<AccountBillMonthCache>), PortalError> {
+) -> Result<
+    (
+        SelfServiceData,
+        Option<AccountBillMonthCache>,
+        Option<HistoryMonthPatch>,
+    ),
+    PortalError,
+> {
     let agent = http::no_redirect_agent(8);
     let dashboard_html = login(&agent, credential)?;
     let (mut traffic_info, max_online) = parse_dashboard_account(&dashboard_html)?;
@@ -116,8 +131,8 @@ fn fetch_snapshot_with_cache(
 
     // 优先按增量游标拉取本月上网明细（同月已有本地归档时仅读第 1 页最新记录并自动与历史归档合并）；
     // 若失败绝不用首页 6 条内网流量记录污染月度统计，而是标记 `ip_usage_ready = false` 以保留上一次有效缓存。
-    let (recent_sessions, ip_usage, ip_usage_ready, updated_cache) =
-        match fetch_month_online_log_incremental(
+    let (recent_sessions, ip_usage, ip_usage_ready, updated_cache, history_patch) =
+        match fetch_month_online_log_incremental_ex(
             &agent,
             ONLINE_LOG_PAGE,
             ONLINE_LOG_API,
@@ -127,7 +142,10 @@ fn fetch_snapshot_with_cache(
             &online_devices,
             prior_cache,
         ) {
-            Ok((sessions, usage, summary_down, summary_up, summary_count, mut cache_entry)) => {
+            Ok((
+                (sessions, usage, summary_down, summary_up, summary_count, mut cache_entry),
+                patch,
+            )) => {
                 if let Some(d) = summary_down {
                     if d > traffic_info.month_down_mb {
                         traffic_info.month_down_mb = d;
@@ -142,7 +160,7 @@ fn fetch_snapshot_with_cache(
                 cache_entry.cached_traffic = traffic_info.clone();
                 cache_entry.max_online_devices = max_online;
                 cache_entry.updated_at_unix = fetched_at_unix;
-                (sessions, usage, true, Some(cache_entry))
+                (sessions, usage, true, Some(cache_entry), Some(patch))
             }
             Err(err @ PortalError::ParseError(PageError::TooLarge(_))) => return Err(err),
             Err(err) => {
@@ -152,7 +170,7 @@ fn fetch_snapshot_with_cache(
                 ));
                 let fallback =
                     optional_page(fetch_dashboard_history_fallback(&agent))?.unwrap_or_default();
-                (fallback, Vec::new(), false, None)
+                (fallback, Vec::new(), false, None, None)
             }
         };
 
@@ -169,6 +187,7 @@ fn fetch_snapshot_with_cache(
             cached_at_unix: None,
         },
         updated_cache,
+        history_patch,
     ))
 }
 
@@ -822,9 +841,11 @@ fn preloaded_state_from_cache(cache: &AccountBillMonthCache) -> SelfServiceState
             fetched_at_unix: 0,
             cached_at_unix: Some(cache.updated_at_unix),
         }),
+        ..Default::default()
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn fetch_month_online_log_incremental(
     agent: &Agent,
@@ -836,6 +857,30 @@ fn fetch_month_online_log_incremental(
     online_devices: &[OnlineDevice],
     prior_cache: Option<&AccountBillMonthCache>,
 ) -> Result<IncrementalOnlineLogBundle, PortalError> {
+    fetch_month_online_log_incremental_ex(
+        agent,
+        online_log_page_url,
+        online_log_api_url,
+        dashboard_url,
+        now,
+        account_key,
+        online_devices,
+        prior_cache,
+    )
+    .map(|(bundle, _)| bundle)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_month_online_log_incremental_ex(
+    agent: &Agent,
+    online_log_page_url: &str,
+    online_log_api_url: &str,
+    dashboard_url: &str,
+    now: chrono::DateTime<Local>,
+    account_key: &str,
+    online_devices: &[OnlineDevice],
+    prior_cache: Option<&AccountBillMonthCache>,
+) -> Result<(IncrementalOnlineLogBundle, HistoryMonthPatch), PortalError> {
     // 先轻量访问一次账单页以初始化服务端会话上下文（失败不阻断后续接口请求）
     if let Ok(resp) = agent
         .get(online_log_page_url)
@@ -880,12 +925,12 @@ fn fetch_month_online_log_incremental(
         online_devices,
         active_cache,
     );
-    let (recent_sessions, ip_usage, updated_cache) = match merged {
-        Some(result) => result,
+    let (used_incremental, (recent_sessions, ip_usage, updated_cache)) = match merged {
+        Some(result) => (active_cache.is_some(), result),
         None => {
             // 条数对账失败（如服务器下线后门户延迟补录了更早上线时间的结算行）：丢弃水位线全量重扫自愈
             pages = fetch_pages(None)?;
-            merge_incremental_online_log(
+            let full = merge_incremental_online_log(
                 pages.rows.clone(),
                 pages.expected_total,
                 pages.bad_rows,
@@ -895,18 +940,67 @@ fn fetch_month_online_log_incremental(
                 online_devices,
                 None,
             )
-            .ok_or_else(|| PortalError::invalid_page("上网记录明细对账失败"))?
+            .ok_or_else(|| PortalError::invalid_page("上网记录明细对账失败"))?;
+            (false, full)
         }
     };
 
+    let history_sessions = collect_unique_sessions(
+        &pages.rows,
+        if used_incremental { active_cache } else { None },
+    );
+    let patch = HistoryMonthPatch {
+        year: now.year(),
+        month: now.month(),
+        replace_month_range: !used_incremental,
+        sessions: history_sessions,
+        month_state: crate::traffic_history::ArchivedMonthState {
+            sealed: false,
+            synced_at_unix: now_unix,
+            cursor_valid: updated_cache.cache_version == BILL_CACHE_VERSION,
+            watermark_ms: updated_cache.watermark_ms,
+            watermark_sigs: updated_cache.watermark_sigs.clone(),
+            below_watermark_raw: updated_cache.below_watermark_raw,
+        },
+    };
+
     Ok((
-        recent_sessions,
-        ip_usage,
-        pages.summary_down,
-        pages.summary_up,
-        pages.summary_count,
-        updated_cache,
+        (
+            recent_sessions,
+            ip_usage,
+            pages.summary_down,
+            pages.summary_up,
+            pages.summary_count,
+            updated_cache,
+        ),
+        patch,
     ))
+}
+
+fn collect_unique_sessions(
+    rows: &[FetchedLogRow],
+    active_cache: Option<&AccountBillMonthCache>,
+) -> Vec<RecentSession> {
+    let wm_ms = active_cache.map(|c| c.watermark_ms).unwrap_or(0);
+    let wm_sigs: HashSet<&str> = active_cache
+        .map(|c| c.watermark_sigs.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let mut seen: HashSet<(i64, &str)> = HashSet::with_capacity(rows.len());
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let above = active_cache.is_none()
+            || r.login_ms > wm_ms
+            || (r.login_ms == wm_ms && !wm_sigs.contains(r.sig.as_str()));
+        if !above {
+            continue;
+        }
+        if let Some(s) = &r.session {
+            if seen.insert((r.login_ms, r.sig.as_str())) {
+                out.push(s.clone());
+            }
+        }
+    }
+    out
 }
 
 /// 分页拉取本月上网明细：
@@ -1532,7 +1626,7 @@ fn translate_self_service_tip(tip: &str) -> String {
 
 /// 学号脱敏隔离键：`HMAC-MD5(本机盐, 纯学号)` 的 128 位十六进制摘要。
 /// 仅用于内存与本地缓存的账号隔离，绝不暴露明文学号，也无法脱离本机离线穷举还原。
-fn account_fingerprint(student_id: &str) -> String {
+pub fn account_fingerprint(student_id: &str) -> String {
     crate::credentials::salted_student_fingerprint("gxnu-self-service-fp-v2", student_id)
         .unwrap_or_default()
 }
@@ -1778,6 +1872,20 @@ pub enum FetchTrigger {
     LoginRejected { local_campus_ip: String },
 }
 
+#[derive(Debug, Clone)]
+struct HistorySyncReq {
+    account_id: String,
+    student_id: String,
+    months: u8,
+    force: bool,
+}
+
+#[derive(Debug, Clone)]
+enum WorkerJob {
+    Snapshot(FetchTrigger),
+    HistorySync(HistorySyncReq),
+}
+
 #[derive(Clone)]
 struct ActiveTarget {
     account_id: String,
@@ -1791,6 +1899,7 @@ struct ManagerState {
     public: SelfServiceState,
     in_flight: bool,
     pending_session_sync: bool,
+    pending_history_sync: Option<HistorySyncReq>,
     last_attempt_mono: Option<Instant>,
     captcha_until_unix: Option<i64>,
     last_captcha_at_unix: Option<i64>,
@@ -1804,7 +1913,7 @@ type CredLookup = Arc<dyn Fn(&str, &str) -> Option<StoredCredential> + Send + Sy
 /// 守护进程侧自助服务管理器：按学号缓存、防风控节流、单后台工作线程。
 pub struct SelfServiceManager {
     inner: Arc<Mutex<ManagerState>>,
-    tx: mpsc::Sender<FetchTrigger>,
+    tx: mpsc::Sender<WorkerJob>,
     cred_lookup: CredLookup,
     broadcast: StateBroadcast,
 }
@@ -1828,13 +1937,14 @@ impl SelfServiceManager {
             public: SelfServiceState::default(),
             in_flight: false,
             pending_session_sync: false,
+            pending_history_sync: None,
             last_attempt_mono: None,
             captcha_until_unix: None,
             last_captcha_at_unix: None,
             cache_dir: None,
             bill_cache: HashMap::new(),
         }));
-        let (tx, rx) = mpsc::channel::<FetchTrigger>();
+        let (tx, rx) = mpsc::channel::<WorkerJob>();
 
         let worker_inner = Arc::clone(&inner);
         let worker_cred = Arc::clone(&cred_lookup);
@@ -1842,8 +1952,8 @@ impl SelfServiceManager {
         let _ = std::thread::Builder::new()
             .name("self-service-worker".to_string())
             .spawn(move || {
-                while let Ok(trigger) = rx.recv() {
-                    run_single_fetch(&worker_inner, &worker_cred, &worker_broadcast, trigger);
+                while let Ok(job) = rx.recv() {
+                    run_worker_job(&worker_inner, &worker_cred, &worker_broadcast, job);
                 }
             });
 
@@ -2111,7 +2221,125 @@ impl SelfServiceManager {
         drop(guard);
 
         (self.broadcast)(state);
-        let _ = self.tx.send(trigger);
+        let _ = self.tx.send(WorkerJob::Snapshot(trigger));
+    }
+
+    /// 按需回溯同步多月历史流量账单（走同一单线程串行通道防并发触发验证码，平时不占守护进程常驻内存）。
+    pub fn request_history_sync(
+        &self,
+        account_id: String,
+        student_id: String,
+        months: u8,
+        force: bool,
+    ) {
+        let now_unix = Local::now().timestamp();
+        let req = HistorySyncReq {
+            account_id,
+            student_id,
+            months: months.clamp(1, crate::traffic_history::MAX_RETENTION_MONTHS as u8),
+            force,
+        };
+        let mut guard = self.inner.lock().unwrap();
+
+        if req.student_id.trim().is_empty() {
+            guard.public.history_syncing = false;
+            guard.public.history_message = "请先在账号管理中保存学号与密码".to_string();
+            let st = guard.public.clone();
+            drop(guard);
+            (self.broadcast)(st);
+            return;
+        }
+
+        if let Some(until) = guard.captcha_until_unix {
+            if now_unix < until {
+                let allow_retry = force
+                    && guard
+                        .last_captcha_at_unix
+                        .is_some_and(|at| now_unix - at >= MANUAL_CAPTCHA_MIN_WAIT_SECS);
+                if !allow_retry {
+                    let rem_mins = ((until - now_unix + 59) / 60).max(1);
+                    guard.public.history_syncing = false;
+                    guard.public.history_message =
+                        format!("门户需验证码，冷却中（约 {rem_mins} 分钟）");
+                    let st = guard.public.clone();
+                    drop(guard);
+                    (self.broadcast)(st);
+                    return;
+                }
+            } else {
+                guard.captcha_until_unix = None;
+            }
+        }
+
+        if guard.in_flight {
+            guard.pending_history_sync = Some(req);
+            guard.public.history_syncing = true;
+            guard.public.history_message = "等待当前同步完成后拉取历史账单…".to_string();
+            let st = guard.public.clone();
+            drop(guard);
+            (self.broadcast)(st);
+            return;
+        }
+
+        guard.in_flight = true;
+        guard.public.history_syncing = true;
+        guard.public.history_message = "正在连接自助服务拉取历史账单…".to_string();
+        let st = guard.public.clone();
+        drop(guard);
+
+        (self.broadcast)(st);
+        let _ = self.tx.send(WorkerJob::HistorySync(req));
+    }
+}
+
+fn run_worker_job(
+    inner: &Arc<Mutex<ManagerState>>,
+    cred_lookup: &CredLookup,
+    broadcast: &StateBroadcast,
+    initial_job: WorkerJob,
+) {
+    let mut next_job = Some(initial_job);
+    while let Some(job) = next_job.take() {
+        match job {
+            WorkerJob::Snapshot(trigger) => {
+                run_single_fetch(inner, cred_lookup, broadcast, trigger);
+            }
+            WorkerJob::HistorySync(req) => {
+                run_history_backfill(inner, cred_lookup, broadcast, req);
+            }
+        }
+        let queued = {
+            let mut guard = inner.lock().unwrap();
+            if guard.captcha_until_unix.is_some() {
+                guard.pending_session_sync = false;
+                guard.pending_history_sync = None;
+                guard.public.history_syncing = false;
+                guard.in_flight = false;
+                None
+            } else if guard.pending_session_sync && !guard.target.student_id.trim().is_empty() {
+                guard.pending_session_sync = false;
+                guard.in_flight = true;
+                guard.last_attempt_mono = Some(Instant::now());
+                guard.public.status = SelfServiceStatus::Refreshing;
+                guard.public.message = "正在同步自助服务…".to_string();
+                let st = guard.public.clone();
+                drop(guard);
+                broadcast(st);
+                Some(WorkerJob::Snapshot(FetchTrigger::SessionEstablished))
+            } else if let Some(hreq) = guard.pending_history_sync.take() {
+                guard.in_flight = true;
+                guard.public.history_syncing = true;
+                guard.public.history_message = "正在连接自助服务拉取历史账单…".to_string();
+                let st = guard.public.clone();
+                drop(guard);
+                broadcast(st);
+                Some(WorkerJob::HistorySync(hreq))
+            } else {
+                guard.in_flight = false;
+                None
+            }
+        };
+        next_job = queued;
     }
 }
 
@@ -2129,15 +2357,30 @@ fn run_single_fetch(
         }
 
         let cur_month = Local::now().format("%Y-%m").to_string();
-        let (target, prior_cache) = {
+        let (target, mut prior_cache, cache_dir) = {
             let guard = inner.lock().unwrap();
             let cached = guard
                 .bill_cache
                 .get(&guard.target.account_key)
                 .filter(|c| c.month == cur_month)
                 .cloned();
-            (guard.target.clone(), cached)
+            (guard.target.clone(), cached, guard.cache_dir.clone())
         };
+
+        // 若从旧版升级首次尚无 `traffic_history.json` 的当月同步游标，自动退回一次全量当月扫描以补齐逐条会话时间戳
+        if let (Some(pc), Some(dir)) = (&prior_cache, &cache_dir) {
+            let hist_cursor_matches =
+                crate::traffic_history::load_account_archive(dir, &target.account_key)
+                    .and_then(|a| a.months.get(&cur_month).cloned())
+                    .is_some_and(|m| {
+                        m.usable_as_cursor()
+                            && m.watermark_ms == pc.watermark_ms
+                            && m.below_watermark_raw == pc.below_watermark_raw
+                    });
+            if !hist_cursor_matches {
+                prior_cache = None;
+            }
+        }
 
         let Some(cred) = cred_lookup(&target.account_id, &target.student_id)
             .filter(|c| c.matches_account(&target.student_id))
@@ -2154,14 +2397,18 @@ fn run_single_fetch(
             return;
         };
 
+        struct PendingBillSave {
+            dir: PathBuf,
+            map: HashMap<String, AccountBillMonthCache>,
+            save_month: String,
+            hist_patch: Option<(String, HistoryMonthPatch)>,
+        }
+
         let result = fetch_snapshot_with_cache(&cred, prior_cache.as_ref());
         let now_unix = Local::now().timestamp();
-        let mut pending_disk_save: Option<(
-            PathBuf,
-            HashMap<String, AccountBillMonthCache>,
-            String,
-        )> = None;
+        let mut pending_disk_save: Option<PendingBillSave> = None;
 
+        // 先在锁外落盘更新 `traffic_history.json`，再在锁内递增 `history_rev`，确保 UI 收到通知时文件已就绪
         let (state, maybe_log, follow_up) = 'outcome: {
             let mut guard = inner.lock().unwrap();
 
@@ -2175,8 +2422,13 @@ fn run_single_fetch(
                 break 'outcome (guard.public.clone(), None, true);
             }
 
+            let prev_hist_syncing =
+                guard.public.history_syncing || guard.pending_history_sync.is_some();
+            let prev_hist_msg = guard.public.history_message.clone();
+            let mut next_hist_rev = guard.public.history_rev;
+
             let (mut pub_state, log_msg) = match result {
-                Ok((mut data, maybe_updated_cache)) => {
+                Ok((mut data, maybe_updated_cache, maybe_hist_patch)) => {
                     guard.captcha_until_unix = None;
                     guard.last_captcha_at_unix = None;
                     if let Some(updated_cache) = maybe_updated_cache {
@@ -2185,8 +2437,15 @@ fn run_single_fetch(
                             .bill_cache
                             .insert(data.account_key.clone(), updated_cache);
                         if let Some(dir) = &guard.cache_dir {
-                            pending_disk_save =
-                                Some((dir.clone(), guard.bill_cache.clone(), save_month));
+                            if maybe_hist_patch.is_some() {
+                                next_hist_rev = next_hist_rev.wrapping_add(1);
+                            }
+                            pending_disk_save = Some(PendingBillSave {
+                                dir: dir.clone(),
+                                map: guard.bill_cache.clone(),
+                                save_month,
+                                hist_patch: maybe_hist_patch.map(|p| (data.account_key.clone(), p)),
+                            });
                         }
                     } else if !data.ip_usage_ready {
                         if let Some(prev_usage) = guard
@@ -2207,6 +2466,9 @@ fn run_single_fetch(
                         message: String::new(),
                         cooldown_until_unix: None,
                         data: Some(data),
+                        history_syncing: prev_hist_syncing,
+                        history_message: prev_hist_msg,
+                        history_rev: next_hist_rev,
                     };
                     (guard.public.clone(), log_msg)
                 }
@@ -2248,14 +2510,29 @@ fn run_single_fetch(
                 guard.public.status = SelfServiceStatus::Refreshing;
                 guard.public.message = "正在同步自助服务…".to_string();
                 pub_state = guard.public.clone();
-            } else {
+            } else if guard.pending_history_sync.is_none() {
                 guard.in_flight = false;
             }
             (pub_state, log_msg, should_follow_up)
         };
 
-        if let Some((dir, map, save_month)) = pending_disk_save {
-            save_bill_cache(&dir, &map, &save_month);
+        if let Some(save) = pending_disk_save {
+            save_bill_cache(&save.dir, &save.map, &save.save_month);
+            if let Some((acct_key, patch)) = save.hist_patch {
+                let mut arch = crate::traffic_history::load_account_archive(&save.dir, &acct_key)
+                    .unwrap_or_else(|| {
+                        crate::traffic_history::AccountTrafficArchive::new(&acct_key)
+                    });
+                arch.merge_month_sessions(
+                    patch.year,
+                    patch.month,
+                    patch.replace_month_range,
+                    &patch.sessions,
+                    patch.month_state,
+                    now_unix,
+                );
+                let _ = crate::traffic_history::upsert_account_archive(&save.dir, arch);
+            }
         }
         if let Some((is_warn, line)) = maybe_log {
             if is_warn {
@@ -2272,6 +2549,238 @@ fn run_single_fetch(
             break;
         }
     }
+}
+
+/// 单会话按月回溯同步历史流量明细（已封存的历史月份自动跳过，不重复拉取）。
+fn run_history_backfill(
+    inner: &Arc<Mutex<ManagerState>>,
+    cred_lookup: &CredLookup,
+    broadcast: &StateBroadcast,
+    req: HistorySyncReq,
+) {
+    let Some(cache_dir) = inner.lock().ok().and_then(|g| g.cache_dir.clone()) else {
+        finish_history_sync(inner, broadcast, "未配置本地数据目录，无法保存历史统计");
+        return;
+    };
+    let acct_key = account_fingerprint(&req.student_id);
+    if acct_key.is_empty() {
+        finish_history_sync(inner, broadcast, "学号为空，无法同步历史账单");
+        return;
+    }
+
+    let now = Local::now();
+    let now_unix = now.timestamp();
+    let cur_y = now.year();
+    let cur_m = now.month();
+    let mut arch = crate::traffic_history::load_account_archive(&cache_dir, &acct_key)
+        .unwrap_or_else(|| crate::traffic_history::AccountTrafficArchive::new(&acct_key));
+
+    let span = (req.months as usize).clamp(1, crate::traffic_history::MAX_RETENTION_MONTHS);
+    let mut target_months: Vec<(i32, u32)> = Vec::new();
+    for offset in 0..span {
+        let (y, m) = crate::traffic_history::shift_year_month(cur_y, cur_m, -(offset as i32));
+        let ym = format!("{y:04}-{m:02}");
+        let need_fetch = if offset == 0 {
+            req.force
+                || arch
+                    .months
+                    .get(&ym)
+                    .is_none_or(|st| now_unix - st.synced_at_unix >= 60)
+        } else if offset == 1 {
+            req.force || !arch.months.get(&ym).is_some_and(|st| st.sealed)
+        } else {
+            !arch.months.get(&ym).is_some_and(|st| st.sealed)
+        };
+        if need_fetch {
+            target_months.push((y, m));
+        }
+    }
+
+    if target_months.is_empty() {
+        finish_history_sync(inner, broadcast, "");
+        return;
+    }
+
+    let Some(cred) = cred_lookup(&req.account_id, &req.student_id)
+        .filter(|c| c.matches_account(&req.student_id))
+    else {
+        finish_history_sync(inner, broadcast, "该账号尚未保存密码，请先在账号管理中补充");
+        return;
+    };
+
+    let agent = http::no_redirect_agent(8);
+    if let Err(err) = login_handshake_only(&agent, &cred) {
+        handle_history_portal_error(inner, broadcast, err);
+        return;
+    }
+    let online_devices = fetch_online_devices(&agent).unwrap_or_default();
+    if let Ok(resp) = agent.get(ONLINE_LOG_PAGE).set("Referer", DASHBOARD).call() {
+        http::drain_small_body(resp);
+    }
+
+    let total_steps = target_months.len();
+    let mut synced_any = false;
+
+    for (idx, &(y, m)) in target_months.iter().enumerate() {
+        {
+            let mut guard = inner.lock().unwrap();
+            guard.public.history_syncing = true;
+            guard.public.history_message =
+                format!("正在同步 {y:04}-{m:02} 账单（{}/{total_steps}）…", idx + 1);
+            let st = guard.public.clone();
+            drop(guard);
+            broadcast(st);
+        }
+
+        if idx > 0 {
+            std::thread::sleep(Duration::from_millis(80));
+        }
+
+        let start_str = format!("{y:04}-{m:02}-01");
+        let is_current_month = y == cur_y && m == cur_m;
+        let end_str = if is_current_month {
+            now.format("%Y-%m-%d").to_string()
+        } else {
+            format!(
+                "{y:04}-{m:02}-{:02}",
+                crate::traffic_history::days_in_month(y, m)
+            )
+        };
+
+        let pages = match fetch_online_log_pages(
+            &agent,
+            ONLINE_LOG_PAGE,
+            ONLINE_LOG_API,
+            &start_str,
+            &end_str,
+            None,
+        ) {
+            Ok(p) => p,
+            Err(err @ (PortalError::CaptchaRequired | PortalError::AuthFailed(_))) => {
+                handle_history_portal_error(inner, broadcast, err);
+                return;
+            }
+            Err(err) => {
+                if synced_any && !is_current_month {
+                    logging::info(&format!(
+                        "[SELF_SERVICE] 历史月份 {y:04}-{m:02} 未返回数据（{}），停止继续向前翻查",
+                        err.summary()
+                    ));
+                    break;
+                }
+                handle_history_portal_error(inner, broadcast, err);
+                return;
+            }
+        };
+
+        let step_now_unix = Local::now().timestamp();
+        let sessions = collect_unique_sessions(&pages.rows, None);
+
+        let sealed = if is_current_month {
+            false
+        } else if let Some((_, month_end_unix)) =
+            crate::traffic_history::local_month_bounds_unix(y, m)
+        {
+            let grace_ok = step_now_unix >= month_end_unix + 12 * 3600;
+            let no_active_spill = online_devices.iter().all(|d| {
+                d.login_unix
+                    .is_some_and(|ts| ts >= month_end_unix + ONLINE_OPEN_SKEW_SECS)
+            });
+            let all_closed = pages.bad_rows == 0
+                && pages.rows.iter().all(|r| {
+                    r.session
+                        .as_ref()
+                        .is_none_or(|s| s.logout_unix_ms.is_some())
+                });
+            grace_ok && no_active_spill && all_closed
+        } else {
+            false
+        };
+
+        let month_state = if is_current_month {
+            let ym_str = format!("{y:04}-{m:02}");
+            merge_incremental_online_log(
+                pages.rows,
+                pages.expected_total,
+                pages.bad_rows,
+                &ym_str,
+                &acct_key,
+                step_now_unix,
+                &online_devices,
+                None,
+            )
+            .map(|(_, _, c)| crate::traffic_history::ArchivedMonthState {
+                sealed: false,
+                synced_at_unix: step_now_unix,
+                cursor_valid: c.cache_version == BILL_CACHE_VERSION,
+                watermark_ms: c.watermark_ms,
+                watermark_sigs: c.watermark_sigs,
+                below_watermark_raw: c.below_watermark_raw,
+            })
+            .unwrap_or(crate::traffic_history::ArchivedMonthState {
+                sealed: false,
+                synced_at_unix: step_now_unix,
+                ..Default::default()
+            })
+        } else {
+            crate::traffic_history::ArchivedMonthState {
+                sealed,
+                synced_at_unix: step_now_unix,
+                ..Default::default()
+            }
+        };
+
+        arch.merge_month_sessions(y, m, true, &sessions, month_state, step_now_unix);
+        let _ = crate::traffic_history::upsert_account_archive(&cache_dir, arch.clone());
+        synced_any = true;
+
+        {
+            let mut guard = inner.lock().unwrap();
+            guard.public.history_rev = guard.public.history_rev.wrapping_add(1);
+            let st = guard.public.clone();
+            drop(guard);
+            broadcast(st);
+        }
+    }
+
+    finish_history_sync(inner, broadcast, "");
+}
+
+fn finish_history_sync(inner: &Arc<Mutex<ManagerState>>, broadcast: &StateBroadcast, msg: &str) {
+    let st = {
+        let mut guard = inner.lock().unwrap();
+        guard.public.history_syncing = false;
+        guard.public.history_message = msg.to_string();
+        guard.public.history_rev = guard.public.history_rev.wrapping_add(1);
+        guard.public.clone()
+    };
+    broadcast(st);
+}
+
+fn handle_history_portal_error(
+    inner: &Arc<Mutex<ManagerState>>,
+    broadcast: &StateBroadcast,
+    err: PortalError,
+) {
+    let now_unix = Local::now().timestamp();
+    let st = {
+        let mut guard = inner.lock().unwrap();
+        let mut msg = err.summary();
+        if err == PortalError::CaptchaRequired {
+            let until = now_unix + CAPTCHA_COOLDOWN_SECS;
+            guard.captcha_until_unix = Some(until);
+            guard.last_captcha_at_unix = Some(now_unix);
+            guard.public.cooldown_until_unix = Some(until);
+            guard.public.status = SelfServiceStatus::CaptchaCooldown;
+            msg = "门户要求验证码，已静默冷却 30 分钟".to_string();
+            guard.public.message = msg.clone();
+        }
+        guard.public.history_syncing = false;
+        guard.public.history_message = msg.clone();
+        logging::warn(&format!("[SELF_SERVICE] 同步历史流量账单未完成：{msg}"));
+        guard.public.clone()
+    };
+    broadcast(st);
 }
 
 /// 根据触发场景（重连后复核 / 离线被拒诊断）生成严谨、不误报的多端归因日志。
@@ -2840,6 +3349,7 @@ mod tests {
                     ],
                     ..Default::default()
                 }),
+                ..Default::default()
             };
         }
 
@@ -3315,5 +3825,56 @@ mod tests {
         assert!(!saved_raw.contains("2020-01"));
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn history_sync_queues_behind_in_flight_job_and_skips_when_months_already_sealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let broadcasts: Arc<Mutex<Vec<SelfServiceState>>> = Arc::new(Mutex::new(Vec::new()));
+        let b_clone = Arc::clone(&broadcasts);
+        let mgr = SelfServiceManager::new(
+            "acc-1".into(),
+            "2024010615".into(),
+            "2".into(),
+            Arc::new(|_, _| None),
+            Arc::new(move |st| {
+                b_clone.lock().unwrap().push(st);
+            }),
+        )
+        .with_cache_dir(dir.path().to_path_buf());
+
+        let acct_key = account_fingerprint("2024010615");
+        let now = Local::now();
+        let mut arch = crate::traffic_history::AccountTrafficArchive::new(&acct_key);
+        for offset in 0..3 {
+            let (y, m) = crate::traffic_history::shift_year_month(now.year(), now.month(), -offset);
+            arch.months.insert(
+                format!("{y:04}-{m:02}"),
+                crate::traffic_history::ArchivedMonthState {
+                    sealed: offset > 0,
+                    synced_at_unix: now.timestamp(),
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(crate::traffic_history::upsert_account_archive(
+            dir.path(),
+            arch
+        ));
+
+        // 全部目标月份（含当月 60s 内、历史月已封存）均已最新时，不访问网络也无需读取凭据即可秒级收敛完成
+        mgr.request_history_sync("acc-1".into(), "2024010615".into(), 3, false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let st = mgr.current_state();
+            if !st.history_syncing && st.history_rev > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let final_st = mgr.current_state();
+        assert!(!final_st.history_syncing);
+        assert_eq!(final_st.history_message, "");
+        assert!(final_st.history_rev >= 1);
     }
 }

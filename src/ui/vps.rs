@@ -394,105 +394,99 @@ pub fn draw_vps_view(
     });
 
     ui.add_space(10.0);
+    ui.spacing_mut().item_spacing.y = 10.0;
 
-    // 2. 主滚动区：新增/编辑表单 + 按需展开的 SSH 配置候选列表 + 已登记服务器卡片列表
-    egui::ScrollArea::vertical()
-        .id_salt("lab_vps_scroll_area")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 10.0;
+    // 2. 主体内容（复用设置中心右侧统一滚动容器）：新增/编辑表单 + 按需展开的 SSH 候选列表 + 已登记服务器卡片列表
+    if form.open {
+        draw_vps_editor_card(
+            ui,
+            p,
+            form,
+            saved,
+            vps_creds,
+            unregistered_ssh,
+            show_discovery,
+            testing_draft,
+            &mut actions,
+        );
+    }
 
-            if form.open {
-                draw_vps_editor_card(
+    if show_discovery {
+        draw_ssh_discovery_card(ui, p, form, unregistered_ssh, &mut actions);
+    }
+
+    if saved.lab_vps_list.is_empty() && !show_discovery {
+        card(ui, p, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(8.0);
+                ui.label(bold_text("尚未登记实验室服务器", 13.0, p.text_secondary));
+                ui.add_space(2.0);
+                ui.label(body_text(
+                    "在上方填写实验室 Ubuntu 服务器的内网 IP 与 SSH 账号后保存，即可随时一键检测与登录校园网",
+                    11.2,
+                    p.text_muted,
+                ));
+                ui.add_space(8.0);
+            });
+        });
+    } else {
+        let grid_w = ui.available_width();
+        let gap = 10.0_f32;
+        let now_unix = Local::now().timestamp();
+        if grid_w >= 680.0 && saved.lab_vps_list.len() >= 2 {
+            let col_w = ((grid_w - gap) * 0.5).floor();
+            for pair in saved.lab_vps_list.chunks(2) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for vps in pair {
+                        let st = statuses.get(&vps.id);
+                        let has_ssh_pwd = vps_creds.get(&vps.id).copied().unwrap_or(false);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(col_w, 10.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                draw_bento_vps_card(
+                                    ctx,
+                                    ui,
+                                    p,
+                                    vps,
+                                    st,
+                                    has_ssh_pwd,
+                                    saved,
+                                    account_creds,
+                                    self_service,
+                                    now_unix,
+                                    col_w,
+                                    form,
+                                    &mut actions,
+                                );
+                            },
+                        );
+                    }
+                });
+            }
+        } else {
+            for vps in &saved.lab_vps_list {
+                let st = statuses.get(&vps.id);
+                let has_ssh_pwd = vps_creds.get(&vps.id).copied().unwrap_or(false);
+                draw_bento_vps_card(
+                    ctx,
                     ui,
                     p,
-                    form,
+                    vps,
+                    st,
+                    has_ssh_pwd,
                     saved,
-                    vps_creds,
-                    unregistered_ssh,
-                    show_discovery,
-                    testing_draft,
+                    account_creds,
+                    self_service,
+                    now_unix,
+                    grid_w,
+                    form,
                     &mut actions,
                 );
             }
-
-            if show_discovery {
-                draw_ssh_discovery_card(ui, p, form, unregistered_ssh, &mut actions);
-            }
-
-            if saved.lab_vps_list.is_empty() && !show_discovery {
-                card(ui, p, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(8.0);
-                        ui.label(bold_text("尚未登记实验室服务器", 13.0, p.text_secondary));
-                        ui.add_space(2.0);
-                        ui.label(body_text(
-                            "在上方填写实验室 Ubuntu 服务器的内网 IP 与 SSH 账号后保存，即可随时一键检测与登录校园网",
-                            11.2,
-                            p.text_muted,
-                        ));
-                        ui.add_space(8.0);
-                    });
-                });
-            } else {
-                let grid_w = ui.available_width();
-                let gap = 10.0_f32;
-                let now_unix = Local::now().timestamp();
-                if grid_w >= 540.0 {
-                    let col_w = ((grid_w - gap) * 0.5).floor();
-                    for pair in saved.lab_vps_list.chunks(2) {
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for vps in pair {
-                                let st = statuses.get(&vps.id);
-                                let has_ssh_pwd = vps_creds.get(&vps.id).copied().unwrap_or(false);
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(col_w, 10.0),
-                                    egui::Layout::top_down(egui::Align::LEFT),
-                                    |ui| {
-                                        draw_bento_vps_card(
-                                            ctx,
-                                            ui,
-                                            p,
-                                            vps,
-                                            st,
-                                            has_ssh_pwd,
-                                            saved,
-                                            account_creds,
-                                            self_service,
-                                            now_unix,
-                                            col_w,
-                                            form,
-                                            &mut actions,
-                                        );
-                                    },
-                                );
-                            }
-                        });
-                    }
-                } else {
-                    for vps in &saved.lab_vps_list {
-                        let st = statuses.get(&vps.id);
-                        let has_ssh_pwd = vps_creds.get(&vps.id).copied().unwrap_or(false);
-                        draw_bento_vps_card(
-                            ctx,
-                            ui,
-                            p,
-                            vps,
-                            st,
-                            has_ssh_pwd,
-                            saved,
-                            account_creds,
-                            self_service,
-                            now_unix,
-                            grid_w,
-                            form,
-                            &mut actions,
-                        );
-                    }
-                }
-            }
-        });
+        }
+    }
 
     draw_vps_account_picker_popover(ctx, p, form, saved, statuses, account_creds, &mut actions);
     actions
@@ -748,186 +742,51 @@ fn draw_vps_editor_card(
         );
 
         let total_w = ui.available_width();
-        let sep_pad = 12.0_f32;
-        let left_w = ((total_w - sep_pad * 2.0 - 1.0) * 0.48).floor().max(180.0);
-        let right_w = (total_w - left_w - sep_pad * 2.0 - 1.0).max(180.0);
         let cols_h = 108.0_f32;
-        let mut no_focus = false;
+        if total_w >= 500.0 {
+            let sep_pad = 12.0_f32;
+            let left_w = ((total_w - sep_pad * 2.0 - 1.0) * 0.48).floor().max(180.0);
+            let right_w = (total_w - left_w - sep_pad * 2.0 - 1.0).max(180.0);
 
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
 
-            // 左栏：服务器地址 + SSH 用户名与端口
-            ui.allocate_ui_with_layout(
-                Vec2::new(left_w, cols_h),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.label(body_text("内网地址或 SSH 连接串", 11.2, p.text_secondary));
-                    let host_resp = styled_text_box(
-                        ui,
-                        p,
-                        "vps_form_host",
-                        left_w,
-                        Some(Icon::Globe),
-                        &mut form.host,
-                        "如 172.16.24.88 或 ssh -p 22 ubuntu@...",
-                        false,
-                        None,
-                        &mut form.request_host_focus,
-                    );
-                    if host_resp.lost_focus() {
-                        form.normalize_inline_ssh_command();
-                    }
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, cols_h),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| draw_vps_editor_left_fields(ui, p, form, left_w),
+                );
 
-                    ui.add_space(6.0);
-                    let port_w = 78.0_f32;
-                    let gap = 8.0_f32;
-                    let user_w = (left_w - port_w - gap).max(90.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            ui.label(body_text("SSH 用户名", 11.2, p.text_secondary));
-                            styled_text_box(
-                                ui,
-                                p,
-                                "vps_form_user",
-                                user_w,
-                                Some(Icon::User),
-                                &mut form.ssh_user,
-                                "如 ubuntu / lab",
-                                false,
-                                None,
-                                &mut no_focus,
-                            );
-                        });
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            ui.label(body_text("端口", 11.2, p.text_secondary));
-                            styled_text_box(
-                                ui,
-                                p,
-                                "vps_form_port",
-                                port_w,
-                                None,
-                                &mut form.ssh_port_text,
-                                "22",
-                                false,
-                                None,
-                                &mut no_focus,
-                            );
-                        });
-                    });
-                },
-            );
+                let (sep_r, _) =
+                    ui.allocate_exact_size(Vec2::new(sep_pad * 2.0 + 1.0, cols_h), Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(sep_r.center().x, sep_r.top() + 2.0),
+                        Pos2::new(sep_r.center().x, sep_r.bottom() - 2.0),
+                    ],
+                    Stroke::new(1.0_f32, p.divider),
+                );
 
-            let (sep_r, _) =
-                ui.allocate_exact_size(Vec2::new(sep_pad * 2.0 + 1.0, cols_h), Sense::hover());
-            ui.painter().line_segment(
-                [
-                    Pos2::new(sep_r.center().x, sep_r.top() + 2.0),
-                    Pos2::new(sep_r.center().x, sep_r.bottom() - 2.0),
-                ],
-                Stroke::new(1.0_f32, p.divider),
-            );
-
-            // 右栏：认证方式 + 密钥路径/密码 + 备注名
-            ui.allocate_ui_with_layout(
-                Vec2::new(right_w, cols_h),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    let name_w = (right_w * 0.44).floor().max(100.0);
-                    let mode_gap = 8.0_f32;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = mode_gap;
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            ui.label(body_text("SSH 认证方式", 11.2, p.text_secondary));
-                            segmented_control(
-                                ui,
-                                p,
-                                "vps_auth_mode_seg",
-                                &mut form.auth_mode_idx,
-                                &["免密密钥", "密码认证"],
-                            );
-                        });
-                        let rem_w = ui.available_width().max(name_w * 0.6);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            ui.label(body_text("服务器备注（选填）", 11.2, p.text_secondary));
-                            styled_text_box(
-                                ui,
-                                p,
-                                "vps_form_name",
-                                rem_w,
-                                None,
-                                &mut form.name,
-                                "如：4090 训练机",
-                                false,
-                                None,
-                                &mut no_focus,
-                            );
-                        });
-                    });
-
-                    ui.add_space(6.0);
-                    if form.auth_mode() == VpsAuthMode::KeyOrConfig {
-                        ui.label(body_text(
-                            "私钥路径（选填，留空自动使用 ~/.ssh 默认密钥与 config）",
-                            11.2,
-                            p.text_secondary,
-                        ));
-                        styled_text_box(
+                ui.allocate_ui_with_layout(
+                    Vec2::new(right_w, cols_h),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        draw_vps_editor_right_fields(
                             ui,
                             p,
-                            "vps_form_identity",
+                            form,
                             right_w,
-                            Some(Icon::Key),
-                            &mut form.identity_file,
-                            "如 C:\\Users\\你的用户名\\.ssh\\id_ed25519",
-                            false,
-                            None,
-                            &mut no_focus,
-                        );
-                    } else {
-                        ui.label(body_text(
-                            "SSH 登录密码（加密存入 Windows 凭据管理器）",
-                            11.2,
-                            p.text_secondary,
-                        ));
-                        let pwd_hint = if is_editing && editing_has_pwd {
-                            "已保存 SSH 密码（留空不修改）"
-                        } else {
-                            "输入该服务器的 SSH 登录密码"
-                        };
-                        let has_input = !form.ssh_password.is_empty();
-                        if !has_input {
-                            form.show_password = false;
-                        }
-                        let mask = !form.show_password;
-                        let eye = if has_input {
-                            Some(&mut form.show_password)
-                        } else {
-                            None
-                        };
-                        styled_text_box(
-                            ui,
-                            p,
-                            "vps_form_password",
-                            right_w,
-                            Some(Icon::Key),
-                            &mut form.ssh_password,
-                            pwd_hint,
-                            mask,
-                            eye,
-                            &mut form.request_password_focus,
-                        );
-                    }
-                },
-            );
-        });
+                            is_editing,
+                            editing_has_pwd,
+                        )
+                    },
+                );
+            });
+        } else {
+            draw_vps_editor_left_fields(ui, p, form, total_w);
+            ui.add_space(4.0);
+            draw_vps_editor_right_fields(ui, p, form, total_w, is_editing, editing_has_pwd);
+        }
 
         if let Some((note, is_err)) = &form.test_note {
             let (fg, bg, bd) = if *is_err {
@@ -956,7 +815,8 @@ fn draw_vps_editor_card(
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(body_text("默认登录账号：", 11.2, p.text_secondary));
                 let resolved_acc = resolve_account_by_id(saved, &form.preferred_account_id);
-                let (clicked, rect) = draw_vps_account_chip(ui, p, saved, resolved_acc, 186.0);
+                let chip_max_w = (total_w - 310.0).clamp(112.0, 186.0);
+                let (clicked, rect) = draw_vps_account_chip(ui, p, saved, resolved_acc, chip_max_w);
                 if clicked {
                     form.picker_just_clicked = true;
                     let key = "__form__".to_string();
@@ -1007,6 +867,166 @@ fn draw_vps_editor_card(
             },
         );
     });
+}
+
+fn draw_vps_editor_left_fields(ui: &mut egui::Ui, p: &Palette, form: &mut LabVpsForm, width: f32) {
+    let mut no_focus = false;
+    ui.spacing_mut().item_spacing.y = 3.0;
+    ui.label(body_text("内网地址或 SSH 连接串", 11.2, p.text_secondary));
+    let host_resp = styled_text_box(
+        ui,
+        p,
+        "vps_form_host",
+        width,
+        Some(Icon::Globe),
+        &mut form.host,
+        "如 172.16.24.88 或 ssh -p 22 ubuntu@...",
+        false,
+        None,
+        &mut form.request_host_focus,
+    );
+    if host_resp.lost_focus() {
+        form.normalize_inline_ssh_command();
+    }
+
+    ui.add_space(6.0);
+    let port_w = 78.0_f32;
+    let gap = 8.0_f32;
+    let user_w = (width - port_w - gap).max(90.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.label(body_text("SSH 用户名", 11.2, p.text_secondary));
+            styled_text_box(
+                ui,
+                p,
+                "vps_form_user",
+                user_w,
+                Some(Icon::User),
+                &mut form.ssh_user,
+                "如 ubuntu / lab",
+                false,
+                None,
+                &mut no_focus,
+            );
+        });
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.label(body_text("端口", 11.2, p.text_secondary));
+            styled_text_box(
+                ui,
+                p,
+                "vps_form_port",
+                port_w,
+                None,
+                &mut form.ssh_port_text,
+                "22",
+                false,
+                None,
+                &mut no_focus,
+            );
+        });
+    });
+}
+
+fn draw_vps_editor_right_fields(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    form: &mut LabVpsForm,
+    width: f32,
+    is_editing: bool,
+    editing_has_pwd: bool,
+) {
+    let mut no_focus = false;
+    ui.spacing_mut().item_spacing.y = 3.0;
+    let name_w = (width * 0.44).floor().max(100.0);
+    let mode_gap = 8.0_f32;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = mode_gap;
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.label(body_text("SSH 认证方式", 11.2, p.text_secondary));
+            segmented_control(
+                ui,
+                p,
+                "vps_auth_mode_seg",
+                &mut form.auth_mode_idx,
+                &["免密密钥", "密码认证"],
+            );
+        });
+        let rem_w = ui.available_width().max(name_w * 0.6);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.label(body_text("服务器备注（选填）", 11.2, p.text_secondary));
+            styled_text_box(
+                ui,
+                p,
+                "vps_form_name",
+                rem_w,
+                None,
+                &mut form.name,
+                "如：4090 训练机",
+                false,
+                None,
+                &mut no_focus,
+            );
+        });
+    });
+
+    ui.add_space(6.0);
+    if form.auth_mode() == VpsAuthMode::KeyOrConfig {
+        ui.label(body_text(
+            "私钥路径（选填，留空自动使用 ~/.ssh 默认密钥与 config）",
+            11.2,
+            p.text_secondary,
+        ));
+        styled_text_box(
+            ui,
+            p,
+            "vps_form_identity",
+            width,
+            Some(Icon::Key),
+            &mut form.identity_file,
+            "如 C:\\Users\\你的用户名\\.ssh\\id_ed25519",
+            false,
+            None,
+            &mut no_focus,
+        );
+    } else {
+        ui.label(body_text(
+            "SSH 登录密码（加密存入 Windows 凭据管理器）",
+            11.2,
+            p.text_secondary,
+        ));
+        let pwd_hint = if is_editing && editing_has_pwd {
+            "已保存 SSH 密码（留空不修改）"
+        } else {
+            "输入该服务器的 SSH 登录密码"
+        };
+        let has_input = !form.ssh_password.is_empty();
+        if !has_input {
+            form.show_password = false;
+        }
+        let mask = !form.show_password;
+        let eye = if has_input {
+            Some(&mut form.show_password)
+        } else {
+            None
+        };
+        styled_text_box(
+            ui,
+            p,
+            "vps_form_password",
+            width,
+            Some(Icon::Key),
+            &mut form.ssh_password,
+            pwd_hint,
+            mask,
+            eye,
+            &mut form.request_password_focus,
+        );
+    }
 }
 
 fn lookup_vps_portal_metrics<'a>(

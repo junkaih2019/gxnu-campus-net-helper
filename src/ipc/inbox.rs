@@ -217,8 +217,19 @@ impl ClientInbox {
             let had_manual_check = state.unread.manual_check.is_some();
             match msg {
                 DaemonToUi::Snapshot(env) => {
+                    let prev_hist = state
+                        .unread
+                        .snapshot
+                        .as_ref()
+                        .map(|s| (s.self_service.history_rev, s.self_service.history_syncing));
+                    let next_hist = (
+                        env.self_service.history_rev,
+                        env.self_service.history_syncing,
+                    );
+                    let hist_changed =
+                        prev_hist != Some(next_hist) && (next_hist.0 > 0 || next_hist.1);
                     state.snapshot(env);
-                    !had_manual_check && state.unread.manual_check.is_some()
+                    (!had_manual_check && state.unread.manual_check.is_some()) || hist_changed
                 }
                 DaemonToUi::LogLine { line } => {
                     if state.unread.logs.len() == MAX_LOG_LINES {

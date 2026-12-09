@@ -126,6 +126,11 @@ struct Cycle {
     enabled: bool,
 }
 
+/// 真实时钟下将长周期等待拆分为最大 5 秒分片：防止系统从待机/后台冻结解冻后因 Win32 相对等待扣除挂起时间而继续沉睡。
+const WAIT_SLICE: Duration = Duration::from_secs(5);
+/// 单次周期等待的实际墙钟流逝超出预期 45 秒以上时，判定期间发生了系统睡眠或 Win11 后台冻结并记录恢复日志。
+const SUSPEND_GAP_THRESHOLD: Duration = Duration::from_secs(45);
+
 struct Shared {
     diagnostics: Box<dyn NetworkCheck>,
     authenticator: CampusAuthenticator,
@@ -135,9 +140,11 @@ struct Shared {
     settings: Mutex<Settings>,
     sink: SnapshotSink,
     control: Mutex<ControlState>,
+    power_guard: Mutex<Box<dyn crate::network_events::PowerKeepAlive>>,
     wake_cv: Condvar,
     latency_jobs: mpsc::SyncSender<(u64, u64)>,
     sample_epoch: i64,
+    real_clock: bool,
     now: Box<dyn Fn() -> Instant + Send + Sync>,
 }
 
@@ -149,6 +156,9 @@ impl Shared {
                 return None;
             }
             if !state.enabled && !state.manual && !state.event_pending && !state.pending_switch {
+                if self.real_clock {
+                    crate::network_events::sync_thread_execution_state(false);
+                }
                 state = self.wake_cv.wait(state).unwrap();
                 continue;
             }
@@ -259,14 +269,55 @@ impl Shared {
         !state.stopped && state.generation == cycle.generation
     }
 
+    fn sync_power_guard(&self, active: bool) {
+        if let Ok(mut guard) = self.power_guard.lock() {
+            guard.set_keep_awake(active);
+        }
+    }
+
+    fn shutdown_power_guard(&self) {
+        if let Ok(mut guard) = self.power_guard.lock() {
+            guard.shutdown();
+        }
+    }
+
     fn wait_duration(&self, duration: Duration) {
-        let state = self.control.lock().unwrap();
-        let _ = self
-            .wake_cv
-            .wait_timeout_while(state, duration, |s| {
-                !s.wake && !s.stopped && s.transition.is_none()
-            })
-            .unwrap();
+        let started = (self.now)();
+        let deadline = started + duration;
+        let mut state = self.control.lock().unwrap();
+        while !state.wake && !state.stopped && state.transition.is_none() {
+            let now = (self.now)();
+            let Some(remaining) = deadline.checked_duration_since(now) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let slice = if self.real_clock {
+                remaining.min(WAIT_SLICE)
+            } else {
+                remaining
+            };
+            let (next_state, timeout_res) = self.wake_cv.wait_timeout(state, slice).unwrap();
+            state = next_state;
+            if !self.real_clock && timeout_res.timed_out() {
+                break;
+            }
+        }
+        let stopped = state.stopped;
+        drop(state);
+
+        if self.real_clock && !stopped {
+            let actual = (self.now)().saturating_duration_since(started);
+            if let Some(suspended) = actual.checked_sub(duration) {
+                if suspended >= SUSPEND_GAP_THRESHOLD {
+                    logging::info(&format!(
+                        "[POWER_RESUME] 检测到系统刚从待机或后台冻结中恢复（暂停约 {}），立即复查连接",
+                        format_suspend_duration(suspended)
+                    ));
+                }
+            }
+        }
     }
 
     fn wait(&self, seconds: u64) {
@@ -351,6 +402,8 @@ impl MonitorControl {
             mode.generation += 1;
             mode.session += 1;
             mode.enabled = true;
+            let prevent_sleep = self.shared.settings.lock().unwrap().prevent_sleep;
+            self.shared.sync_power_guard(prevent_sleep);
             self.shared.publish_locked(
                 &mut mode,
                 MonitorState::Checking,
@@ -372,6 +425,7 @@ impl MonitorControl {
         mode.generation += 1;
         mode.manual = false;
         mode.enabled = false;
+        self.shared.sync_power_guard(false);
         mode.wake = true;
         self.shared
             .publish_locked(&mut mode, MonitorState::Paused, None, "监控已暂停", None);
@@ -403,6 +457,7 @@ impl MonitorControl {
             mode.enabled = false;
             mode.manual = false;
             mode.generation += 1;
+            self.shared.shutdown_power_guard();
             self.shared.wake_cv.notify_all();
         }
         mode.generation
@@ -437,7 +492,10 @@ impl MonitorControl {
         if gateway_changed || zone_changed {
             mode.metrics.active_portal.clear();
         }
+        let keep_awake = mode.enabled && !mode.stopped && settings.prevent_sleep;
         *current = settings;
+        drop(current);
+        self.shared.sync_power_guard(keep_awake);
         if !rescan {
             return Ok(());
         }
@@ -453,7 +511,9 @@ impl MonitorControl {
         let mut mode = self.shared.control.lock().unwrap();
         ensure_running(&mode)?;
         let settings = settings.normalized();
+        let keep_awake = mode.enabled && !mode.stopped && settings.prevent_sleep;
         *self.shared.settings.lock().unwrap() = settings;
+        self.shared.sync_power_guard(keep_awake);
         self.shared.flush_latency(&mut mode);
         mode.transition = None;
         mode.generation += 1;
@@ -481,14 +541,16 @@ impl NetworkMonitor {
         settings: Settings,
         sink: SnapshotSink,
     ) -> Self {
-        Self::with_clock(
+        Self::with_clock_and_power(
             diagnostics,
             authenticator,
             credentials,
             metrics_store,
             settings,
             sink,
+            true,
             Instant::now,
+            Box::new(crate::network_events::Win32PowerKeepAwake::new()),
         )
     }
 
@@ -501,8 +563,34 @@ impl NetworkMonitor {
         sink: SnapshotSink,
         now: impl Fn() -> Instant + Send + Sync + 'static,
     ) -> Self {
+        Self::with_clock_and_power(
+            diagnostics,
+            authenticator,
+            credentials,
+            metrics_store,
+            settings,
+            sink,
+            false,
+            now,
+            Box::new(crate::network_events::NoopPowerKeepAwake),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_clock_and_power(
+        diagnostics: impl NetworkCheck + 'static,
+        authenticator: CampusAuthenticator,
+        credentials: CredentialProvider,
+        metrics_store: Arc<MetricsStore>,
+        settings: Settings,
+        sink: SnapshotSink,
+        real_clock: bool,
+        now: impl Fn() -> Instant + Send + Sync + 'static,
+        power_guard: Box<dyn crate::network_events::PowerKeepAlive>,
+    ) -> Self {
         let (latency_jobs, jobs) = mpsc::sync_channel(1);
         let shared = Arc::new(Shared {
+            real_clock,
             now: Box::new(now),
             latency_jobs,
             sample_epoch: chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default(),
@@ -514,6 +602,7 @@ impl NetworkMonitor {
             settings: Mutex::new(settings.normalized()),
             sink,
             control: Mutex::new(ControlState::default()),
+            power_guard: Mutex::new(power_guard),
             wake_cv: Condvar::new(),
         });
         let weak = Arc::downgrade(&shared);
@@ -722,6 +811,29 @@ impl Shared {
     }
 }
 
+fn format_suspend_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        format!("{secs} 秒")
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins} 分钟")
+        } else {
+            format!("{mins} 分 {rem} 秒")
+        }
+    } else {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins == 0 {
+            format!("{hours} 小时")
+        } else {
+            format!("{hours} 小时 {mins} 分钟")
+        }
+    }
+}
+
 fn record_auth_event(shared: &Shared, success: bool, reason: DisconnectReason) {
     let point =
         TelemetryPoint::auth_event(chrono::Local::now().timestamp(), success, reason.as_str());
@@ -912,6 +1024,11 @@ fn run(shared: Arc<Shared>) {
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default();
+        if shared.real_clock {
+            crate::network_events::sync_thread_execution_state(
+                cycle.enabled && settings.prevent_sleep,
+            );
+        }
 
         if cycle.switching_account {
             handle_account_switch(&shared, cycle, &settings, &mut failures, &mut backoff);
@@ -1191,6 +1308,9 @@ fn run(shared: Arc<Shared>) {
         );
         logging::info(&format!("[RETRY_BACKOFF] {} 秒后再次检测", delay.as_secs()));
         shared.wait_duration(delay);
+    }
+    if shared.real_clock {
+        crate::network_events::sync_thread_execution_state(false);
     }
 }
 
@@ -2020,5 +2140,69 @@ mod tests {
         let snap = f.until(|s| s.reason == Some(DisconnectReason::CredentialsMissing));
         assert!(snap.message.contains("缺密码账号"));
         f.assert_no_submission();
+    }
+
+    #[test]
+    fn power_keep_awake_tracks_start_pause_settings_and_shutdown() {
+        struct SpyPower(Arc<Mutex<Vec<bool>>>);
+        impl crate::network_events::PowerKeepAlive for SpyPower {
+            fn set_keep_awake(&mut self, active: bool) {
+                self.0.lock().unwrap().push(active);
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let dir = tempfile::tempdir().unwrap();
+        let mut monitor = NetworkMonitor::with_clock_and_power(
+            FixedCheck(true),
+            CampusAuthenticator::with_url("http://127.0.0.1:9/login"),
+            Arc::new(|_| None),
+            Arc::new(MetricsStore::new(dir.path())),
+            Settings::default(),
+            Arc::new(|_| {}),
+            false,
+            Instant::now,
+            Box::new(SpyPower(Arc::clone(&events))),
+        );
+        let ctrl = monitor.control();
+
+        // 默认 prevent_sleep = true：开始监控即启用保活，暂停立即释放
+        ctrl.start().unwrap();
+        assert_eq!(*events.lock().unwrap(), vec![true]);
+
+        ctrl.pause().unwrap();
+        assert_eq!(*events.lock().unwrap(), vec![true, false]);
+
+        // 监控运行中动态开关 prevent_sleep 立即同步，无需重连网络
+        ctrl.start().unwrap();
+        assert_eq!(*events.lock().unwrap(), vec![true, false, true]);
+
+        let mut cfg = Settings {
+            prevent_sleep: false,
+            ..Settings::default()
+        };
+        ctrl.update_settings(cfg.clone(), false).unwrap();
+        assert_eq!(*events.lock().unwrap(), vec![true, false, true, false]);
+
+        cfg.prevent_sleep = true;
+        ctrl.update_settings(cfg, false).unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![true, false, true, false, true]
+        );
+
+        monitor.shutdown();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![true, false, true, false, true, false]
+        );
+        assert_eq!(
+            format_suspend_duration(Duration::from_secs(75)),
+            "1 分 15 秒"
+        );
+        assert_eq!(
+            format_suspend_duration(Duration::from_secs(3720)),
+            "1 小时 2 分钟"
+        );
     }
 }
