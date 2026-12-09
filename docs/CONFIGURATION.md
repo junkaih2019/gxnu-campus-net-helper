@@ -11,7 +11,8 @@
 | Windows 凭据 `GXNUCampusLogin/vps/<服务器ID>` | 实验室服务器在密码认证模式下独立隔离保存的 SSH 加密密码 |
 | `logs\app.log`（及 `.1` ~ `.5`） | 原始结构化运行日志，单文件上限 2 MB、保留 5 份轮转 |
 | `metrics.jsonl` | 最近 48 小时（上限 5000 条）通断与诊断遥测记录；首次启动自动从 `app.log` 回填历史 |
-| `traffic.json` | 按本机加盐脱敏账号指纹（`fp1:`）与日期记录的近 90 天物理网卡增量流量统计（旧明文桶启动自动无损迁移） |
+| `traffic.json` | 按本机加盐脱敏账号指纹（`fp1:`）与日期记录的近 90 天物理网卡每小时/每日增量流量统计（旧明文桶启动自动无损迁移） |
+| `traffic_history.json` | 按本机加盐脱敏账号指纹归档的近 12 个月自助服务多终端上下行会话历史（供「设置 → 总流量统计」离线秒开与多维筛选） |
 | `bill_usage_cache.json` | 自助服务当月上网明细的增量水位线与各终端 IP 汇总流量缓存（仅含加盐脱敏指纹，跨月自动清理） |
 | `ui_prefs.json` | 界面偏好（浅/深色主题、缩放比例、窗口大小、主页卡片布局模式与分隔条比例） |
 | `update_cache.json` | 自动更新最近检查时间戳与远端新版本元数据缓存 |
@@ -61,6 +62,7 @@
 | `offline_interval` | integer | `5` ~ `300` | `15` | 离线状态下复检间隔（秒） |
 | `confirm_failures` | integer | `1` ~ `5` | `2` | 连续失败达到此次数后才判定离线并触发自动重连 |
 | `auto_start_monitoring` | boolean | — | `false` | 启动程序后是否自动进入监控状态 |
+| `prevent_sleep` | boolean | — | `true` | 监控运行期间阻止系统自动睡眠与 Win11 锁屏后台冻结（屏幕正常熄灭省电，暂停监控自动释放） |
 | `auto_boot` | boolean | — | `false` | 开机自动启动到系统托盘（以注册表 `HKCU\...\Run\GXNUCampusLoginRS` 为准） |
 | `auto_check_updates` | boolean | — | `true` | 联网状态下每 12 小时静默检查 GitHub Release 新版本 |
 | `skipped_update_version` | string | — | `""` | 用户选择跳过提醒的版本号；为空表示不跳过 |
@@ -78,7 +80,7 @@
 | `GXNU_ZOOM` | `0.75` ~ `1.25` | 临时覆盖界面缩放比例 |
 | `GXNU_SHOW_TRAFFIC` | `0` / `1` | 临时覆盖主页是否展示「本机流量」卡片 |
 | `GXNU_VIEW` | `home` / `settings` | 指定启动时打开主页还是设置中心 |
-| `GXNU_SETTINGS_TAB` | `account` / `monitor` / `display` / `notify` | 指定进入设置中心时的默认目录页 |
+| `GXNU_SETTINGS_TAB` | `account` / `server` / `display` / `monitor` / `notify` / `traffic` | 指定进入设置中心时的默认目录页 |
 | `GXNU_NO_TAKEOVER` | `1` | 禁用新版自动接管后台守护进程与自动改写开机自启路径（开发测试隔离用） |
 
 ---

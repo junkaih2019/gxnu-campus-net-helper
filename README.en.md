@@ -20,7 +20,7 @@
 ## ✨ Interface Overview
 
 <p align="center">
-  <img src="docs/images/readme-overview-light.png" alt="GXNU Campus Network Helper v0.2.9 unified interface showcase (Main Dashboard, Lab Shared Server Management, Quick Tray Flyout, Context Menu & 5-State Tray)">
+  <img src="docs/images/readme-overview-light.png" alt="GXNU Campus Network Helper v0.2.10 unified interface showcase (Main Dashboard, Lab Shared Server Management, Quick Tray Flyout, Context Menu & 5-State Tray)">
 </p>
 
 <details>
@@ -48,9 +48,9 @@
 
 ## 💡 Key Features
 
-- 🔄 **Zero-Config Multi-Campus Auto-Reconnect**: Automatically discovers and switches across **Yucai / Yanshan / Wangcheng** Dr.COM gateways (with an optional custom gateway override); dual-path connectivity checks filter out single-host blips and sign back in after sleep/wake, Wi-Fi switches, or session timeouts.
-- 📊 **Instant Traffic Cache & Device Sign-Out**: Syncs with GXNU Self-Service to toggle **Carrier throughput / Campus quota** with 0ms cold-start incremental caching, inspect recent session history, deduplicate dual-BRAS sessions, and **sign out (`注销`) occupying devices** in one click.
-- 🖥️ **Lab Shared Server Management (`Server`)**: Auto-discovers campus/LAN Ubuntu servers from `~/.ssh/config` for agentless SSH campus probing, per-server account selection, live online account/carrier badges, ownership-verified sign-out (preventing accidental disconnection of labmates), and per-server monthly traffic tracking.
+- 🔄 **Zero-Config Multi-Campus Reconnect & Win11 Lock-Screen Keep-Alive**: Automatically discovers and switches across **Yucai / Yanshan / Wangcheng** Dr.COM gateways; keeps background monitoring alive across Win11 lock screens without preventing display turn-off, and reconnects the instant the screen wakes from manual sleep or lid-close.
+- 📊 **Multi-Dimensional Traffic History & Device Sign-Out**: Syncs with GXNU Self-Service to toggle **Carrier throughput / Campus quota**, explore **Monthly / Daily / Hourly** traffic history under **设置 → 总流量统计** (with an interactive active-day calendar, per-IP / server filtering, real local hourly curves, and automatic period merging for unsplit multi-hour campus bills), and **sign out (`注销`) occupying devices** in one click.
+- 🖥️ **Lab Shared Server Management**: Under **设置 → 服务器管理** (or from the Home quick card), auto-discovers campus/LAN Ubuntu servers from `~/.ssh/config` for agentless SSH campus probing, per-server account selection, live online account/carrier badges, ownership-verified sign-out, and per-server monthly traffic tracking.
 - ⚡ **Instant Left-click Tray Flyout**: Single-click the tray icon for a minimalist native flyout to switch accounts, inspect traffic, identify online lab servers, sign out devices, and check stability without opening the main window.
 - 👥 **Dual-Exit Setup, Multi-Account Switch & VPN Guard**: Pair Carrier + Campus (`校园网`) exits in one click, add extra exits for the same student ID without retyping credentials, and auto-sync password updates across peer exits; warns to close VPN/proxy software before switching to the Campus exit.
 - ⬆️ **Smooth Daemon Takeover & In-Place Self-Update**: Launching a newer portable `.exe` cleanly hands off from an older running background daemon and updates the startup path; in-app self-update verifies SHA-256 checksums and syncs versioned filenames automatically.
@@ -60,13 +60,13 @@
 
 ## 🚀 Quick Start
 
-1. **Download & Run**: Grab **`gxnu-campus-net-helper-v0.2.9.exe`** from [Releases](https://github.com/junkaih2019/gxnu-campus-net-helper/releases/latest), place it in a **permanent folder**, and run it directly (no installer or extraction needed).
+1. **Download & Run**: Grab **`gxnu-campus-net-helper-v0.2.10.exe`** from [Releases](https://github.com/junkaih2019/gxnu-campus-net-helper/releases/latest), place it in a **permanent folder**, and run it directly (no installer or extraction needed).
    > 💡 If Windows SmartScreen appears on first launch, click **More info → Run anyway** (you can verify the hash against `SHA256SUMS.txt` on the release page).
 2. **Add Account**: Enter your student ID and password on the left, select your exit (`校园网 / 电信 / 联通 / 移动 / 广电`) on the right — optionally keeping **同时生成「校园网」快捷切换项** checked to pair both exits at once — and click **验证并添加账号 (Verify & Add)**; adding extra exits for the same student ID later requires no password re-entry.
 3. **Everyday Use**:
    - **Close the main window (`×`)** anytime to keep monitoring silently in the tray with minimal RAM;
    - **Left-click** the tray icon for the quick flyout, **double-click** for the main window, or **right-click** for the context menu;
-   - Auto-start at sign-in is enabled by default during first-time setup and can be toggled under **设置 → 监控与自启**; lab server users can click **Server** in the titlebar to import and manage shared Ubuntu servers.
+   - Auto-start at sign-in is enabled by default during first-time setup and can be toggled under **设置 → 监控与自启**; lab server users can open **设置 → 服务器管理** to import and manage shared Ubuntu servers, or **设置 → 总流量统计** to inspect historical traffic across all devices.
 
 ### Tray 5-State Indicators
 
@@ -80,8 +80,8 @@
 
 - **Do I need to reconfigure anything when moving between Yucai, Yanshan, and Wangcheng campuses?**  
   No. Multi-campus gateway discovery runs automatically — racing campus gateways and sniffing captive-portal redirects with strict GXNU subnet & protocol verification (never leaking credentials on public Wi-Fi or home routers). For special lab subnets, a collapsible **Custom (`自定义`)** override is available under **设置 → 监控与自启 → 认证网关**.
-- **How does Lab Shared Server (`Server`) management work, and is it safe on multi-user servers?**  
-  No agent or daemon needs to be installed on the server (only standard `python3` and SSH access). Click **Server** in the titlebar to import hosts from `~/.ssh/config` or add a campus IP, then pick any saved campus account per server; if a labmate's account is already signed in, it is labeled without re-authenticating, and sign-out verifies student-ID ownership first so you never kick a labmate's running job by mistake.
+- **How does Lab Shared Server management work, and is it safe on multi-user servers?**  
+  No agent or daemon needs to be installed on the server (only standard `python3` and SSH access). Open **设置 → 服务器管理** to import hosts from `~/.ssh/config` or add a campus IP, then pick any saved campus account per server; if a labmate's account is already signed in, it is labeled without re-authenticating, and sign-out verifies student-ID ownership first so you never kick a labmate's running job by mistake.
 - **Why are there both "Carrier" (`运营商`) and "Campus" (`校园网`) traffic views?**  
   Carrier broadband exits (Telecom / Unicom / Mobile / Broadnet) are unmetered, whereas the self-service package quota only applies to the Campus (`校园网`) exit. The app defaults to your active exit and lets you toggle anytime (and swap the left Home card between **Account Traffic** and **Lab Servers** in one click).
 - **Does it conflict with Clash / Mihomo (TUN mode)?**  
